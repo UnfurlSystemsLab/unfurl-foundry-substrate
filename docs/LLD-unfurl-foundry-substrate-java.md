@@ -613,6 +613,25 @@ Offer fragments and AI invocables live in `com.unfurl.foundry.substrate.offers` 
   run them, is the provider's configuration and governance (Foundry LLD-management-api-and-operations, *`agent.run`:
   served contracts and agent selection*). `AiOffers.AGENT_REF` is the field name every consumer and provider shares.
 - **Fault fragments** are the matching DCP `FaultPolicy` declarations for those offers. `foundry-substrate-offers` supplies canonical fault policies for `agent.run`, `skill.invoke`, `tool.call`, `rag.search`, and `provider.call`; passive catalog entries must still publish `faults.emitted: []`.
+- **Module claims declare what their code uses from other substrate modules.** A need is required when the module
+  cannot run without it, and optional when it runs without it. The engine's claim
+  (`foundry-substrate-engine/.../unfurl-catalog.yaml`) needs:
+
+  | Capability | Required? | Port or type the engine uses |
+  |---|---|---|
+  | `model-provider` | required | `ModelProvider` |
+  | `tool.invoke` | required | `ToolRegistry`, a constructor argument; `DefaultToolRegistry` in tools implements it |
+  | `prompt.compose` | required | `PromptAssembler`, which the engine builds itself |
+  | `foundry.reference-resolution` | required | `DataReferenceResolver`, which the engine builds itself |
+  | `rag.search` | **optional** | `RagRetriever` |
+
+  `rag.search` is optional because the engine uses the retriever only when a phase names a RAG query *and* a retriever
+  is supplied (REVIEW-embedded-engine-modularity-2026-10-31 B). All are `transport=in-process`, with the port or type as
+  `shape`.
+
+  Fabric matches each need to the module offering it, and nests a used module under its user (Fabric
+  LLD-fabric-studio-api, *Containment derived from bindings*). So a composition shows the engine with tools, prompt,
+  resolver and RAG under it.
 - **Provider adapter claims** expose the neutral ports they implement. For example, a Spring AI adapter offers `model-provider`, `embedding-provider`, and `vector-store`; `spring-ai.*` bean names remain host-owned runtime leaf dependencies or metadata, never the capabilities consumed by Foundry, RAG, or Flowfoundry closure.
 - **AI invocables** implement the substrate `ContractInvocable`:
 

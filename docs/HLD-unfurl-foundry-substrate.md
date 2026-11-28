@@ -287,6 +287,11 @@ Foundry adds a third, data-driven flavor on top of the same registry: **per-tena
 
 Catalog claims for substrate components must use the neutral port names when they depend on provider implementations: `model-provider`, `embedding-provider`, and `vector-store`. Framework-specific names such as Spring AI are adapter-internal implementation details. A Spring AI adapter may declare host-owned Spring bean needs as runtime leaf bindings, but its offers still satisfy the neutral provider ports so recursive DCP closure can select it like any other provider adapter.
 
+A substrate module's claim also declares what its code uses from the other substrate modules, required or optional as
+the code is (LLD *Offer fragments*: module claims). The engine, for example, needs tool invocation, prompt composition
+and reference resolution, and optionally RAG search. A composition's dependencies are then the modules' own declarations,
+never inferred from how they are packaged.
+
 In every case the concrete implementation behind a logical name is a **frozen, negotiated binding** — resolved at runtime, never discovered or re-negotiated in the hot path.
 
 ---
