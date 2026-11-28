@@ -18,9 +18,20 @@ claim:
     - concern: ai.provider.implementation
       rationale: The engine delegates provider-specific HTTP / SDK calls to a ModelProvider adapter; it does not implement Anthropic / OpenAI / Azure / Ollama wire formats itself.
       owned_by: urn:unfurl:foundry:provider-adapter
+  # What the engine's code uses from the other substrate modules, required or optional as the code is
+  # (LLD-unfurl-foundry-substrate-java, Offer fragments: module claims).
   dependencies:
     needs:
       - "model-provider@v1?transport=profile-binding&shape=com.unfurl.foundry.substrate.ports.ModelProvider"
+      # Every agent run resolves its tools through the ToolRegistry the engine is constructed with.
+      - "tool.invoke@v1?transport=in-process&shape=com.unfurl.foundry.substrate.ports.ToolRegistry"
+      # The engine assembles each phase's prompt itself.
+      - "prompt.compose@v1?transport=in-process&shape=com.unfurl.foundry.substrate.prompt.PromptAssembler"
+      # Phase inputs resolve their data references through the engine's own resolver.
+      - "foundry.reference-resolution@v1?transport=in-process&shape=com.unfurl.foundry.substrate.resolver.DataReferenceResolver"
+    # The engine retrieves only when a phase names a RAG query and a retriever is supplied; without one it runs.
+    optional:
+      - "rag.search@v1?transport=in-process&shape=com.unfurl.foundry.substrate.ports.RagRetriever"
   offers:
     - capability: agent.execute
       description: Run an agent's reasoning loop; substrate plugins are discovered via the assembly composition, not via runtime configuration.
