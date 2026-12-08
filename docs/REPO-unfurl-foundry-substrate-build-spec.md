@@ -61,6 +61,7 @@ The implementation-ready file/type/test backlog and migration order are maintain
 5. **Context policy:** add explicit history selection, pinned facts, summaries, tool-result retention, provenance retention, and token allocation without hidden memory.
 6. **Governed delegation:** add `AgentDelegate` and explicit child context projection; child budgets use lower-of composition and permissions use intersection.
 7. **Resolved `agentRef` view:** preserve `id@version`, definition digest, schema refs, harness policy, dependency provenance, governance, and DCP binding identity.
+8. **Configurator and Console additions (proposed 2026-12-08):** `inputPolicyRefs`, `DelegationPolicy`, `AgentToolRef`, `ActivationFence`, `AgentStartRequest` and the fenced delegation fields; `InputPolicy` and its registry; `DelegatingAgentTool`; create-if-absent start in `EmbeddedAgentRuntime`; the four new event types; unchanged digests for existing definitions (LLD, *Configurator and Console additions*). Acceptance: the delegation and fencing scenarios of Foundry's LLD 11.1 pass against the embedded runtime, and every existing digest test passes unchanged. Install the substrate reactor before Foundry's slice 2.
 
 Each slice must update public-record codec tests, architecture tests, event/error behavior, and Foundry consumer compatibility. No slice may introduce an SDK, transport, persistent store, MCP client, approval queue, or concurrent scheduler into this repository.
 
