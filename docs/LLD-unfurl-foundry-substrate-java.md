@@ -934,6 +934,60 @@ Enterprise tests:
 
 ---
 
+## Configurator and Console additions (proposed 2026-12-08, not implemented)
+
+The substrate's half of unfurl-foundry's
+[HLD](../../unfurl-foundry/docs/HLD-agent-configurator-and-console.md) and
+[LLD](../../unfurl-foundry/docs/LLD-agent-configurator-and-console.md) for the Configurator and Console. Everything
+here stays neutral: no persistence, transport or product code enters this repository.
+
+**Domain (`foundry-substrate-domain`).**
+- `AgentDefinition` gains `inputPolicyRefs` (ordered `List<String>`, empty by default) and `delegationPolicy`
+  (`DelegationPolicy(int maxDepth)`, `maxDepth >= 1`, null by default). Existing constructors keep their meaning.
+- `AgentToolRef` (Value Object) parses `agent:<id>@<version>`; anything else under the `agent:` prefix is invalid.
+- `AgentDefinitionValidator` refuses an `agent:` reference that is not exactly pinned (`AGENT_TOOL_REF_INVALID`), an
+  agent with agent tools and no `delegationPolicy` (`DELEGATION_POLICY_REQUIRED`), and a reference to its own identity
+  (`AGENT_TOOL_SELF_REFERENCE`). Whether a referenced agent exists is a product check (Foundry LLD 3.3).
+- `ActivationFence(String activationRef, long token)` (delegation package, `token >= 1`).
+- `AgentStartRequest(AgentDefinition agent, Map<String, Object> input, ExecutionContext context, String runId,
+  ActivationFence fence)`: `runId` and `fence` are both present or both absent.
+- `AgentDelegationRequest` gains `activationRef`, `childRunId` and `fence` (all present or all absent).
+
+**Ports (`foundry-substrate-ports`).**
+- `AgentRuntime` gains `start(AgentStartRequest)`. Its default implementation delegates the no-run-id form to the
+  existing `start` and refuses a caller-given run id with `RUN_ID_NOT_SUPPORTED`, so a runtime that cannot honour it
+  says so instead of starting a second run.
+- `InputPolicy` (Chain of Responsibility): `InputPolicyDecision evaluate(InputPolicyRequest request, ExecutionContext
+  context)`. The request carries the agent reference and its input. The decision is `ALLOW`, `TRANSFORM` (replaced
+  input, plus redactions as `{path, rule}` and never values) or `DENY` (`code`, safe `message`).
+- `InputPolicyRegistry`: `Optional<InputPolicy> resolve(String policyRef, ExecutionContext context)`, as
+  `SemanticValidatorRegistry` does for validators.
+
+**Engine (`foundry-substrate-engine`).**
+- `EmbeddedAgentRuntime` applies the agent's input policies in order before the first phase. A `DENY` fails the run
+  with `INPUT_POLICY_DENIED` before any model call; an unresolved reference fails it at start with
+  `INPUT_POLICY_UNBOUND`.
+- `EmbeddedAgentRuntime.start(AgentStartRequest)` implements create-if-absent over its in-memory store, with the same
+  fence semantics as Foundry's durable runtime, so the embedded and durable paths pass the same delegation tests.
+- `DelegatingAgentTool` (Adapter: `AgentDelegate` as a tool):
+  - The activation id is `<agentRunId>/<phaseId>/<toolCallId>`, all three read with
+    `ToolCallScope.from(request.metadata())`. `toolCallId` is the engine's own attempt identity, minted per call and
+    kept across continuations. It is never `ToolCallRequest.callId`, the provider's correlation id, which a model may
+    repeat within a phase and which would reuse a previous child or raise `CHILD_RUN_CONFLICT`. A request without a
+    tool-call scope is refused with `TOOL_CALL_SCOPE_MISSING`.
+  - It increments `ExecutionContext.metadata["unfurl.delegationDepth"]`, refusing beyond `maxDepth` with the
+    structured failure `DELEGATION_DEPTH_EXCEEDED` before any start.
+  - It invokes the delegate with `activationRef`, `childRunId` and `fence`, after the host's takeover.
+- `SequentialAgentDelegate` uses `start(AgentStartRequest)` when the request carries a child run id. Its permission
+  intersection, tool narrowing and lower-of budget are unchanged.
+
+**Serialization.** `CanonicalAgentDefinitionDigest` omits an empty `inputPolicyRefs` and a null `delegationPolicy`, so
+existing digests are unchanged. A test pins the digests of the existing examples.
+
+**Events.** `AgentEventType` adds `INPUT_POLICY_APPLIED`, `INPUT_POLICY_DENIED`, `DELEGATION_STARTED` and
+`DELEGATION_COMPLETED`. Payloads stay metadata-only: policy reference, decision kind, redacted paths, worker
+reference, child run id and activation id.
+
 ## Implementation Sequence
 
 1. Create the Maven multi-module skeleton, centralized dependency/plugin management, JDK 21 compiler settings, coordinated publishing version, Maven Enforcer rules, ArchUnit baseline, and the dependency on `unfurl-substrate` (+ `unfurl-dcp` for the `offers` module only).
