@@ -1016,6 +1016,10 @@ here stays neutral: no persistence, transport or product code enters this reposi
   current holder, read from the `ActivationFencing` port (so a continuation assembled by a new engine instance, as a
   durable host does, stays fenced): the host serializes continuations of one run.
 
+  Event order around a terminal save is a contract a host may count on (Foundry LLD-agent-configurator-and-console 8):
+  every save that moves a run to a terminal status is followed, before any other event of that run, by exactly one
+  terminal run event (`AGENT_COMPLETED`, `AGENT_FAILED` or `AGENT_CANCELLED`) of that run.
+
   Each `ExternalCallBoundary.Call` of a fenced run carries its writer: `Call.writer` is a
   `Writer(String runId, ActivationFence fence)` naming the fenced run and the fence it is written under, null for an
   unfenced run (the compatibility constructor leaves it null). The engine sets it to the run and its writer fence. A
