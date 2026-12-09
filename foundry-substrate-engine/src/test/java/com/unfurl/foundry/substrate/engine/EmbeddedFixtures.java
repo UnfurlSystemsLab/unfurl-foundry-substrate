@@ -48,7 +48,7 @@ final class EmbeddedFixtures {
     /** Fixture Factory: a one-phase agent that calls the model once and may use the given tools. */
     static AgentDefinition agent(String id, List<String> tools, List<String> inputPolicies, DelegationPolicy delegation) {
         return new AgentDefinition(id, "1", Map.of(),
-                List.of(new AgentPhase("work", null, "model", tools, null, Map.of("prompt", "$.input.prompt"),
+                List.of(new AgentPhase("work", null, "model", tools, null, Map.of("prompt", "$.agent.input.prompt"),
                         Map.of(), List.of(), tools.isEmpty() ? 0 : 2)),
                 List.of(), Map.of("type", "object"), "model", tools, BudgetPolicy.none(), List.of(),
                 inputPolicies, delegation);

@@ -1,6 +1,8 @@
 package com.unfurl.foundry.substrate.engine;
 
 import com.unfurl.foundry.substrate.events.AgentEventType;
+import com.unfurl.foundry.substrate.model.Message;
+import com.unfurl.foundry.substrate.model.MessageRole;
 import com.unfurl.foundry.substrate.model.ModelRequest;
 import com.unfurl.foundry.substrate.model.ModelResponse;
 import com.unfurl.foundry.substrate.ports.InputPolicy;
@@ -23,6 +25,7 @@ import static com.unfurl.foundry.substrate.engine.EmbeddedFixtures.reply;
 import static com.unfurl.foundry.substrate.engine.EmbeddedFixtures.runtime;
 import static com.unfurl.foundry.substrate.engine.EmbeddedFixtures.tools;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.tuple;
 
 /** Input policies in the embedded runtime: order, transform, deny, unbound, events and what run state keeps. */
 class EmbeddedInputPolicyTest {
@@ -53,6 +56,10 @@ class EmbeddedInputPolicyTest {
         assertThat(run.status()).isEqualTo(AgentRunStatus.COMPLETED);
         assertThat(run.agentInput()).isEqualTo(Map.of("prompt", "CARD ****"));
         assertThat(store.runs.values()).allSatisfy(saved -> assertThat(saved.agentInput().toString()).doesNotContain("4111"));
+        // The model must receive the transformed prompt itself: checking only for the absence of "4111" would also
+        // pass if the phase input resolved to nothing and the model saw an empty prompt.
+        assertThat(requests.get(0).messages()).extracting(Message::role, Message::content)
+                .containsExactly(tuple(MessageRole.USER, "CARD ****"));
         assertThat(requests.get(0).messages().toString()).doesNotContain("4111");
         var applied = sink.events.stream().filter(e -> e.eventType() == AgentEventType.INPUT_POLICY_APPLIED).toList();
         assertThat(applied).hasSize(2);

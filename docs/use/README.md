@@ -85,7 +85,7 @@ AgentPhase classify = new AgentPhase(
     "claude-opus-4-7",                          // modelRef
     List.of(),                                  // allowedToolRefs
     null,                                       // ragQueryRef
-    Map.of("text", "$.input.text"),             // input
+    Map.of("text", "$.agent.input.text"),       // input
     Map.of("category", "$.output.category"),    // outputMapping
     List.of(),                                  // dependencies
     0);                                         // maxToolIterations
