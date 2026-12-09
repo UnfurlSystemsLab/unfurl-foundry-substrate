@@ -3,6 +3,7 @@ package com.unfurl.foundry.substrate.ports;
 import com.unfurl.foundry.substrate.delegation.ActivationFence;
 
 import java.util.Optional;
+import java.util.function.Supplier;
 
 /**
  * Port: the host's per-run activation fence.
@@ -23,6 +24,27 @@ public interface ActivationFencing {
      * holder won; tokens are never reused, so a lost takeover can never be repeated with the same token.
      */
     boolean takeOver(String tenantId, String runId, Optional<ActivationFence> expected, ActivationFence next);
+
+    /**
+     * Guarded action: runs {@code action} under the run's fence lock iff {@code writer} is the run's current fence, so
+     * the check and the write are one critical section with every {@link #takeOver}. A store's own lock nests inside
+     * this one, never the reverse, and {@code action} is a store write, never an external send.
+     *
+     * @return the action's result
+     * @throws com.unfurl.foundry.substrate.delegation.ActivationFencedException when another holder has taken the run
+     *         over (the action does not run)
+     */
+    <T> T whileCurrent(String tenantId, String runId, ActivationFence writer, Supplier<T> action);
+
+    /**
+     * Guard: refuses a writer whose fence is no longer current (the pre-send confirmation), read under the fence lock.
+     *
+     * @throws com.unfurl.foundry.substrate.delegation.ActivationFencedException when another holder has taken the run
+     *         over
+     */
+    default void requireCurrent(String tenantId, String runId, ActivationFence writer) {
+        whileCurrent(tenantId, runId, writer, () -> null);
+    }
 
     /** Normalizer: the tenant key of a run, {@code ""} for a tenantless embedded run. */
     static String tenantKey(String tenantId) {

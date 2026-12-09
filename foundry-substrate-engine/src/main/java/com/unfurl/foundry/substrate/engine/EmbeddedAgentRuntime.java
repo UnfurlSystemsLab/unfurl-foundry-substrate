@@ -108,7 +108,7 @@ public final class EmbeddedAgentRuntime implements AgentRuntime, AgentToolContin
     private final com.unfurl.foundry.substrate.ports.ModelRequestProjector modelRequestProjector;
     private final Map<String, PromptTemplate> templates;
     private final InputPolicyRegistry inputPolicies;
-    private final InMemoryActivationFencing fencing;
+    private final ActivationFencing fencing;
     /**
      * Start identity (definition and the caller's input) of each fenced run, keyed by tenant key and run id, compared
      * by structural equality for the create-if-absent start. Kept in memory beside the in-memory run store only; it is
@@ -264,8 +264,10 @@ public final class EmbeddedAgentRuntime implements AgentRuntime, AgentToolContin
     /**
      * Ports and Adapters constructor with input policies and activation fencing: as above, plus the
      * {@link InputPolicyRegistry} that resolves each agent's {@code inputPolicyRefs} (an agent declaring one the registry
-     * cannot resolve fails {@code INPUT_POLICY_UNBOUND}) and the {@link InMemoryActivationFencing} whose per-run lock
-     * guards the create-if-absent start and every write of a fenced run. Share that fencing with the
+     * cannot resolve fails {@code INPUT_POLICY_UNBOUND}) and the {@link ActivationFencing} whose guarded action
+     * ({@link ActivationFencing#whileCurrent}) covers the create-if-absent start and every write of a fenced run: an
+     * {@link InMemoryActivationFencing} for an embedded host, the host's durable fence store otherwise. Share that
+     * fencing with the
      * {@link DelegatingAgentTool}s of the same host so their takeovers and this runtime's checks agree.
      */
     public EmbeddedAgentRuntime(
@@ -277,7 +279,7 @@ public final class EmbeddedAgentRuntime implements AgentRuntime, AgentToolContin
             ExternalCallBoundary externalCallBoundary, com.unfurl.foundry.substrate.ports.ModelRequestProjector modelRequestProjector,
             com.unfurl.foundry.substrate.ports.CorrectionProgressObserver correctionObserver,
             com.unfurl.foundry.substrate.ports.ModelStreamObserver streamObserver,
-            InputPolicyRegistry inputPolicies, InMemoryActivationFencing fencing
+            InputPolicyRegistry inputPolicies, ActivationFencing fencing
     ) {
         this.inputPolicies = Objects.requireNonNull(inputPolicies, "input policy registry is required (InputPolicyRegistry.none() for none)");
         this.fencing = Objects.requireNonNull(fencing, "activation fencing is required");
@@ -498,10 +500,9 @@ public final class EmbeddedAgentRuntime implements AgentRuntime, AgentToolContin
             throw new IllegalStateException("tool continuation snapshot is not current");
         State state = new State(waiting.tenantId(), waiting.runId(), definition, waiting.agentInput(),
                 new LinkedHashMap<>(waiting.phases()), waiting.cost(), waiting.createdAt());
-        // A fenced run continues as its current holder: the host serializes continuations of one run.
-        if (startIdentities.containsKey(ActivationFencing.tenantKey(waiting.tenantId()) + "\n" + waiting.runId())) {
-            state.fence = fencing.fence(waiting.tenantId(), waiting.runId()).orElse(null);
-        }
+        // A fenced run continues as its current holder, read from the fencing port so a continuation assembled by a new
+        // engine instance (a durable host's) stays fenced; the host serializes continuations of one run.
+        state.fence = fencing.fence(waiting.tenantId(), waiting.runId()).orElse(null);
         // This SPI handles a tool wait before output validation. The host must reject any already-started correction recovery.
         var messages = new ArrayList<>(saved.messages());
         var calls = new ArrayList<>(saved.toolCalls());
@@ -724,7 +725,7 @@ public final class EmbeddedAgentRuntime implements AgentRuntime, AgentToolContin
                         ? java.util.Objects.requireNonNull(pendingExecutor.execute(pending, effectiveRequest, context), "suspended tool executor returned no result")
                         : externalCallBoundary.invoke(new ExternalCallBoundary.Call(
                         state.tenantId, state.runId, toolScope.toolCallId(),
-                        ExternalCallBoundary.Kind.TOOL, call.toolName(), effectiveRequest),
+                        ExternalCallBoundary.Kind.TOOL, call.toolName(), effectiveRequest, writer(state)),
                         () -> {
                             confirmCurrent(state);
                             return executor.execute(effectiveRequest, context);
@@ -1244,7 +1245,7 @@ public final class EmbeddedAgentRuntime implements AgentRuntime, AgentToolContin
                         callMetadata), context);
         ModelResponse response = structuredToolCalls(externalCallBoundary.invoke(new ExternalCallBoundary.Call(
                 state.tenantId, state.runId, callId,
-                ExternalCallBoundary.Kind.PROVIDER, modelRef, request),
+                ExternalCallBoundary.Kind.PROVIDER, modelRef, request, writer(state)),
                 () -> {
                     confirmCurrent(state);
                     return invokeProvider(provider, request, context, state.runId, phase.id(), callId);
@@ -1773,6 +1774,14 @@ public final class EmbeddedAgentRuntime implements AgentRuntime, AgentToolContin
  */
     private void confirmCurrent(State state) {
         if (state.fence != null) fencing.requireCurrent(state.tenantId, state.runId, state.fence);
+    }
+
+/**
+ * Factory: the writer of an external call of this run, so a durable boundary can fence the call's intent and confirm
+ * the writer before the send (Foundry LLD 5.5); null for an unfenced run.
+ */
+    private static ExternalCallBoundary.Writer writer(State state) {
+        return state.fence == null ? null : new ExternalCallBoundary.Writer(state.runId, state.fence);
     }
 
     /** Value Object: the identity a fenced run was started with, compared structurally by the idempotent start. */

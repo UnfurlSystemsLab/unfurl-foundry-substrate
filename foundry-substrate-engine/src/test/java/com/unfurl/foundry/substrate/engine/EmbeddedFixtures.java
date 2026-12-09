@@ -36,7 +36,7 @@ final class EmbeddedFixtures {
     /** Fixture Factory: an embedded runtime over the given ports, with input policies and fencing bound. */
     static EmbeddedAgentRuntime runtime(ModelProvider provider, ToolRegistry tools, AgentEventSink sink,
                                         AgentRunStore store, ExternalCallBoundary boundary,
-                                        InputPolicyRegistry policies, InMemoryActivationFencing fencing) {
+                                        InputPolicyRegistry policies, com.unfurl.foundry.substrate.ports.ActivationFencing fencing) {
         return new EmbeddedAgentRuntime(new StaticProviderRegistry().registerModel("model", provider), tools, null,
                 (cost, context) -> com.unfurl.foundry.substrate.guardrail.GuardrailDecision.allow(),
                 (tool, args, context) -> com.unfurl.foundry.substrate.guardrail.PermissionDecision.allow(),

@@ -60,6 +60,7 @@ public final class InMemoryActivationFencing implements ActivationFencing {
      *
      * @throws ActivationFencedException when another holder has taken the run over
      */
+    @Override
     public <T> T whileCurrent(String tenantId, String runId, ActivationFence writer, Supplier<T> action) {
         String key = key(tenantId, runId);
         synchronized (lock(key)) {
@@ -70,11 +71,6 @@ public final class InMemoryActivationFencing implements ActivationFencing {
             if (!Objects.equals(current, writer)) throw new ActivationFencedException(runId);
             return action.get();
         }
-    }
-
-    /** Guard: refuses a writer whose fence is no longer current (the embedded pre-send confirmation). */
-    public void requireCurrent(String tenantId, String runId, ActivationFence writer) {
-        whileCurrent(tenantId, runId, writer, () -> null);
     }
 
     /** Key Strategy: tenant key and run id, separated by a newline that neither may contain meaningfully. */

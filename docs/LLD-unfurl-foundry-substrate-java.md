@@ -972,8 +972,12 @@ here stays neutral: no persistence, transport or product code enters this reposi
 - `ActivationFencing` (Port): the host's per-run activation fence. `Optional<ActivationFence> fence(tenantId, runId)`
   and `boolean takeOver(tenantId, runId, Optional<ActivationFence> expected, ActivationFence next)`, which installs
   `next` iff the current fence equals `expected` (empty = none yet) and `next.token` is `expected.token + 1`, or 1.
-  Foundry's `ActivationFenceStore` extends it; the engine ships `InMemoryActivationFencing`. A tenantless (embedded)
-  run uses the tenant key `""`.
+  `<T> T whileCurrent(tenantId, runId, writer, Supplier<T> action)` (Guarded action) runs `action` under the run's fence
+  lock iff `writer` is the current fence, and otherwise raises `ActivationFencedException`; `requireCurrent(tenantId,
+  runId, writer)` is its check alone (a default method). Every fenced write runs inside `whileCurrent`, so the check and
+  the write are one critical section with every `takeOver`; a store's own lock nests inside the fence lock, never the
+  reverse, and `action` never spans an external send. Foundry's `ActivationFenceStore` extends the port; the engine ships
+  `InMemoryActivationFencing`. A tenantless (embedded) run uses the tenant key `""`.
 - `InputPolicy` (Chain of Responsibility): `InputPolicyDecision evaluate(InputPolicyRequest request, ExecutionContext
   context)`. The request carries the agent reference (`id@version`) and its input. The decision is `ALLOW`, `TRANSFORM`
   (replaced input, plus redactions as `InputRedaction(path, rule)` and never values) or `DENY` (`code`, safe
@@ -989,9 +993,10 @@ here stays neutral: no persistence, transport or product code enters this reposi
   nothing changes.
 - `EmbeddedAgentRuntime.start(AgentStartRequest)` implements create-if-absent over its run store, with the same fence
   semantics as Foundry's durable runtime, so the embedded and durable paths pass the same delegation tests. It is
-  constructed with an `InMemoryActivationFencing` (a new one by default) and shares that object's per-run lock, so a
-  fence check and the write it guards are one critical section with every takeover; hosts pass the same instance to
-  their `DelegatingAgentTool`s. Under the child run's lock:
+  constructed with an `ActivationFencing` (a new `InMemoryActivationFencing` by default; a durable host passes its own
+  store) and runs every fenced write through its `whileCurrent`, so a fence check and the write it guards are one
+  critical section with every takeover; hosts pass the same instance to their `DelegatingAgentTool`s. Under the child
+  run's lock:
   1. the run's current fence differs from `request.fence` → `ActivationFencedException`;
   2. no run with that id → create it under that id and run it, the run carrying its writer fence;
   3. a run with the same definition and input → return its current state without executing again (the embedded runtime
@@ -1005,7 +1010,20 @@ here stays neutral: no persistence, transport or product code enters this reposi
   the same lock and raises `ActivationFencedException` when it is stale. A stale writer therefore never commits state
   and never begins a send; a send already past that check completes once and is never repeated by the new holder, who
   receives the existing run (step 3). A tool continuation (`continueTool`) of a fenced run continues as the run's
-  current holder: the host serializes continuations of one run.
+  current holder, read from the `ActivationFencing` port (so a continuation assembled by a new engine instance, as a
+  durable host does, stays fenced): the host serializes continuations of one run.
+
+  Each `ExternalCallBoundary.Call` of a fenced run carries its writer: `Call.writer` is a
+  `Writer(String runId, ActivationFence fence)` naming the fenced run and the fence it is written under, null for an
+  unfenced run (the compatibility constructor leaves it null). The engine sets it to the run and its writer fence. A
+  durable boundary uses it to fence its intent record and to confirm the writer immediately before the send (Foundry
+  LLD-agent-configurator-and-console 5.5); `ExternalCallBoundary.direct()` ignores it. A host whose call belongs to one
+  run but is fenced by another (a composition's child-agent call, fenced by the child run's fence) names the fenced run
+  in `Writer.runId`.
+
+  A durable host's start identity is its own: the embedded engine's in-memory comparison (step 3) covers only runs that
+  engine instance started, so a host that assembles a new engine per start (Foundry) compares the stored identity
+  itself, under the same fence lock, before delegating the create to the engine.
 
   The scenarios of Foundry's LLD 11.1 hold against the embedded runtime with these rows
   (`EmbeddedActivationFencingTest`, and through the tool in `DelegatingAgentToolTest`):
