@@ -934,7 +934,7 @@ Enterprise tests:
 
 ---
 
-## Configurator and Console additions (proposed 2026-12-08, not implemented)
+## Configurator and Console additions (implemented 2026-12-09, build-spec slice 8)
 
 The substrate's half of unfurl-foundry's
 [HLD](../../unfurl-foundry/docs/HLD-agent-configurator-and-console.md) and
@@ -943,50 +943,115 @@ here stays neutral: no persistence, transport or product code enters this reposi
 
 **Domain (`foundry-substrate-domain`).**
 - `AgentDefinition` gains `inputPolicyRefs` (ordered `List<String>`, empty by default) and `delegationPolicy`
-  (`DelegationPolicy(int maxDepth)`, `maxDepth >= 1`, null by default). Existing constructors keep their meaning.
+  (`DelegationPolicy(int maxDepth)`, `maxDepth >= 1`, null by default). Existing constructors keep their meaning. Both
+  components carry `@JsonInclude` (`NON_EMPTY`, `NON_NULL`), so every mapper, not only the canonical digest, omits them
+  when unset and an existing definition serializes to the same bytes.
 - `AgentToolRef` (Value Object) parses `agent:<id>@<version>`; anything else under the `agent:` prefix is invalid.
+  `AgentToolRef.isAgentTool(ref)` tests the prefix, `AgentToolRef.of(definition)` collects every agent tool reference in
+  `toolRefs` and in each phase's `allowedToolRefs`, in declaration order without duplicates.
 - `AgentDefinitionValidator` refuses an `agent:` reference that is not exactly pinned (`AGENT_TOOL_REF_INVALID`), an
-  agent with agent tools and no `delegationPolicy` (`DELEGATION_POLICY_REQUIRED`), and a reference to its own identity
-  (`AGENT_TOOL_SELF_REFERENCE`). Whether a referenced agent exists is a product check (Foundry LLD 3.3).
+  agent with agent tools and no `delegationPolicy` (`DELEGATION_POLICY_REQUIRED`), a reference to its own identity
+  (`AGENT_TOOL_SELF_REFERENCE`), and a blank or repeated input policy reference (`INPUT_POLICY_REF_INVALID`). Each
+  message starts with its code. Whether a referenced agent exists is a product check (Foundry LLD 3.3).
 - `ActivationFence(String activationRef, long token)` (delegation package, `token >= 1`).
-- `AgentStartRequest(AgentDefinition agent, Map<String, Object> input, ExecutionContext context, String runId,
-  ActivationFence fence)`: `runId` and `fence` are both present or both absent.
-- `AgentDelegationRequest` gains `activationRef`, `childRunId` and `fence` (all present or all absent).
+- `ActivationFencedException` (delegation package, code `ACTIVATION_FENCED`): a write or a start by a holder whose fence
+  is no longer the run's current fence. Foundry's durable stores raise the same type.
+- `AgentDelegationRequest` gains `activationRef`, `childRunId` and `fence` (all present or all absent), and `input`
+  (optional). When `input` is present it is the child's complete input, in place of the `{objective, context, sources}`
+  projection: an agent tool's arguments are the worker's own input, validated against the worker's `inputSchema`, so a
+  worker reads the same input whether it runs directly, as a composition task or as an agent tool. `objective` stays
+  required and names the call.
 
 **Ports (`foundry-substrate-ports`).**
+- `AgentStartRequest(AgentDefinition agent, Map<String, Object> input, ExecutionContext context, String runId,
+  ActivationFence fence)`: `runId` and `fence` are both present or both absent. It lives beside `AgentRuntime` because
+  it carries the `ExecutionContext` of `substrate-ports`, which the domain does not depend on.
 - `AgentRuntime` gains `start(AgentStartRequest)`. Its default implementation delegates the no-run-id form to the
   existing `start` and refuses a caller-given run id with `RUN_ID_NOT_SUPPORTED`, so a runtime that cannot honour it
   says so instead of starting a second run.
+- `ActivationFencing` (Port): the host's per-run activation fence. `Optional<ActivationFence> fence(tenantId, runId)`
+  and `boolean takeOver(tenantId, runId, Optional<ActivationFence> expected, ActivationFence next)`, which installs
+  `next` iff the current fence equals `expected` (empty = none yet) and `next.token` is `expected.token + 1`, or 1.
+  Foundry's `ActivationFenceStore` extends it; the engine ships `InMemoryActivationFencing`. A tenantless (embedded)
+  run uses the tenant key `""`.
 - `InputPolicy` (Chain of Responsibility): `InputPolicyDecision evaluate(InputPolicyRequest request, ExecutionContext
-  context)`. The request carries the agent reference and its input. The decision is `ALLOW`, `TRANSFORM` (replaced
-  input, plus redactions as `{path, rule}` and never values) or `DENY` (`code`, safe `message`).
+  context)`. The request carries the agent reference (`id@version`) and its input. The decision is `ALLOW`, `TRANSFORM`
+  (replaced input, plus redactions as `InputRedaction(path, rule)` and never values) or `DENY` (`code`, safe
+  `message`).
 - `InputPolicyRegistry`: `Optional<InputPolicy> resolve(String policyRef, ExecutionContext context)`, as
   `SemanticValidatorRegistry` does for validators.
 
 **Engine (`foundry-substrate-engine`).**
-- `EmbeddedAgentRuntime` applies the agent's input policies in order before the first phase. A `DENY` fails the run
-  with `INPUT_POLICY_DENIED` before any model call; an unresolved reference fails it at start with
-  `INPUT_POLICY_UNBOUND`.
-- `EmbeddedAgentRuntime.start(AgentStartRequest)` implements create-if-absent over its in-memory store, with the same
-  fence semantics as Foundry's durable runtime, so the embedded and durable paths pass the same delegation tests.
-- `DelegatingAgentTool` (Adapter: `AgentDelegate` as a tool):
+- `EmbeddedAgentRuntime` applies the agent's input policies in order before the first phase, each seeing the previous
+  one's output. A `DENY` fails the run with `INPUT_POLICY_DENIED` before any model call; an unresolved reference (or no
+  registry) fails it at start with `INPUT_POLICY_UNBOUND`. A run failed by its input policies stores an empty input, so
+  a refused value is never retained; a transformed run stores only the transformed input. Without input policies
+  nothing changes.
+- `EmbeddedAgentRuntime.start(AgentStartRequest)` implements create-if-absent over its run store, with the same fence
+  semantics as Foundry's durable runtime, so the embedded and durable paths pass the same delegation tests. It is
+  constructed with an `InMemoryActivationFencing` (a new one by default) and shares that object's per-run lock, so a
+  fence check and the write it guards are one critical section with every takeover; hosts pass the same instance to
+  their `DelegatingAgentTool`s. Under the child run's lock:
+  1. the run's current fence differs from `request.fence` → `ActivationFencedException`;
+  2. no run with that id → create it under that id and run it, the run carrying its writer fence;
+  3. a run with the same definition and input → return its current state without executing again (the embedded runtime
+     has no journal, so a non-terminal state is returned as it is and the caller treats it as unresolved). The start
+     identity (definition and the caller's input) of each fenced run is kept in memory beside the in-memory run store
+     for this comparison, by structural equality; it is never written to run state;
+  4. otherwise → `IllegalStateException` with code `CHILD_RUN_CONFLICT`.
+
+  Every later write of a fenced run (each state save) and every external call it makes (checked immediately before the
+  call boundary, the embedded form of pre-send confirmation) compares the run's writer fence with the current one under
+  the same lock and raises `ActivationFencedException` when it is stale. A stale writer therefore never commits state
+  and never begins a send; a send already past that check completes once and is never repeated by the new holder, who
+  receives the existing run (step 3). A tool continuation (`continueTool`) of a fenced run continues as the run's
+  current holder: the host serializes continuations of one run.
+
+  The scenarios of Foundry's LLD 11.1 hold against the embedded runtime with these rows
+  (`EmbeddedActivationFencingTest`, and through the tool in `DelegatingAgentToolTest`):
+
+  | Pause point of A | Expected |
+  |---|---|
+  | P1 before its start | A's start → `ACTIVATION_FENCED`; B's child executes once |
+  | P2/P3 after its start, before the pre-send confirmation | A's confirmation fails, A sends nothing and commits nothing; B receives the run unresolved |
+  | P4 after confirmation, before the send | A sends once; A's next state write → `ACTIVATION_FENCED`; B receives the run unresolved and sends nothing; one send |
+  | P5 after the send, before its result is recorded | as P4 |
+  | P6 after the result, before A's state commit | A's commit → `ACTIVATION_FENCED`; one send |
+
+  Through a delegate, "unresolved" is the structured failure `CHILD_OUTCOME_UNRESOLVED`; a durable host resolves it
+  from its journal instead (Foundry LLD 5.5, 5.6).
+- `DelegatingAgentTool` (Adapter: `AgentDelegate` as a `ToolExecutor`). Constructed per supervisor with the supervisor's
+  agent id, the worker's `AgentToolRef`, the supervisor's `DelegationPolicy`, the `AgentDelegate`, the host's
+  `ActivationFencing` and an `AgentEventSink`:
   - The activation id is `<agentRunId>/<phaseId>/<toolCallId>`, all three read with
     `ToolCallScope.from(request.metadata())`. `toolCallId` is the engine's own attempt identity, minted per call and
     kept across continuations. It is never `ToolCallRequest.callId`, the provider's correlation id, which a model may
     repeat within a phase and which would reuse a previous child or raise `CHILD_RUN_CONFLICT`. A request without a
     tool-call scope is refused with `TOOL_CALL_SCOPE_MISSING`.
-  - It increments `ExecutionContext.metadata["unfurl.delegationDepth"]`, refusing beyond `maxDepth` with the
-    structured failure `DELEGATION_DEPTH_EXCEEDED` before any start.
-  - It invokes the delegate with `activationRef`, `childRunId` and `fence`, after the host's takeover.
-- `SequentialAgentDelegate` uses `start(AgentStartRequest)` when the request carries a child run id. Its permission
-  intersection, tool narrowing and lower-of budget are unchanged.
+  - The child run id is `child-` plus the unpadded base64url SHA-256 of `tenantKey + "\n" + activationId`.
+  - It increments `ExecutionContext.metadata["unfurl.delegationDepth"]` (absent = 0), refusing beyond `maxDepth` with the
+    structured failure `DELEGATION_DEPTH_EXCEEDED` before any takeover or start.
+  - It takes over the child run (read the fence, `takeOver` to the next token under the activation id); a lost
+    takeover is the structured failure `ACTIVATION_FENCED` and nothing starts.
+  - It invokes the delegate with `activationRef`, `childRunId`, `fence` and `input` = the tool arguments. A successful
+    terminal returns its `output`; a structured failure returns as the tool's structured failure.
+  - It publishes `DELEGATION_STARTED` before the delegate call and `DELEGATION_COMPLETED` after it, on the
+    supervisor's run and phase.
+- `SequentialAgentDelegate` uses `start(AgentStartRequest)` when the request carries a child run id, and the request's
+  `input` when present. It carries `unfurl.delegationDepth` from the caller's context into the child's. An
+  `ActivationFencedException` returns the structured failure `ACTIVATION_FENCED`; `CHILD_RUN_CONFLICT` returns as that
+  failure code. A returned child that is still `RUNNING` (an adopted run the embedded runtime cannot recover) returns
+  the structured failure `CHILD_OUTCOME_UNRESOLVED`, never a fabricated result. Its permission intersection, tool
+  narrowing and lower-of budget are unchanged, and narrowing keeps the child's `inputPolicyRefs` and
+  `delegationPolicy`.
 
 **Serialization.** `CanonicalAgentDefinitionDigest` omits an empty `inputPolicyRefs` and a null `delegationPolicy`, so
-existing digests are unchanged. A test pins the digests of the existing examples.
+existing digests are unchanged. `CanonicalAgentDefinitionDigestGoldenTest` pins the canonical bytes and digests of
+fixtures recorded before the change.
 
 **Events.** `AgentEventType` adds `INPUT_POLICY_APPLIED`, `INPUT_POLICY_DENIED`, `DELEGATION_STARTED` and
-`DELEGATION_COMPLETED`. Payloads stay metadata-only: policy reference, decision kind, redacted paths, worker
-reference, child run id and activation id.
+`DELEGATION_COMPLETED`. Payloads stay metadata-only: policy reference, decision kind, redacted paths with their rules,
+worker reference, child run id and activation id.
 
 ## Implementation Sequence
 

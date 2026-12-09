@@ -23,5 +23,13 @@ public enum AgentEventType {
     RAG_RETRIEVED,
     GUARDRAIL_TRIPPED,
     OUTPUT_VALIDATION_FAILED,
-    OUTPUT_CORRECTION_REQUESTED
+    OUTPUT_CORRECTION_REQUESTED,
+    /** An input policy allowed or transformed the input; payload: policyRef, decision, redactions as {path, rule}. */
+    INPUT_POLICY_APPLIED,
+    /** An input policy refused the input; payload: policyRef, code. The run then fails INPUT_POLICY_DENIED. */
+    INPUT_POLICY_DENIED,
+    /** An agent tool started (or reattached to) its worker; payload: workerRef, childRunId, activationId. */
+    DELEGATION_STARTED,
+    /** An agent tool's worker returned; payload: workerRef, childRunId, activationId, outcome (and failure code). */
+    DELEGATION_COMPLETED
 }

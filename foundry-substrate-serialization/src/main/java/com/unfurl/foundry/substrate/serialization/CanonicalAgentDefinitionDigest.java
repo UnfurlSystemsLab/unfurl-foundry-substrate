@@ -42,7 +42,11 @@ public final class CanonicalAgentDefinitionDigest {
         }
     }
 
-    /** Returns stable JSON after excluding raw mutable secret/runtime metadata only. */
+    /**
+     * Returns stable JSON after excluding raw mutable secret/runtime metadata only. Input policies and the delegation
+     * policy are digest-bearing when set and omitted when unset (their components are {@code @JsonInclude}), so
+     * definitions recorded before they existed keep their bytes.
+     */
     public String canonicalJson(AgentDefinition definition) {
         if (definition == null) {
             throw new IllegalArgumentException("agent definition is required");
@@ -50,7 +54,8 @@ public final class CanonicalAgentDefinitionDigest {
         AgentDefinition canonical = new AgentDefinition(
                 definition.id(), definition.version(), sanitizeMap(definition.metadata()), definition.phases(),
                 definition.edges(), definition.inputSchema(), definition.defaultModelRef(), definition.toolRefs(),
-                sanitizeBudgetPolicy(definition.budgetPolicy()), definition.skillRefs());
+                sanitizeBudgetPolicy(definition.budgetPolicy()), definition.skillRefs(),
+                definition.inputPolicyRefs(), definition.delegationPolicy());
         return codec.toJson(canonical);
     }
 
