@@ -679,7 +679,7 @@ public final class EmbeddedAgentRuntime implements AgentRuntime, AgentToolContin
                         call.id(), call.toolName(), call.arguments(), toolScope.metadata());
                 ToolCallDecision interceptorDecision = retained
                         ? new ToolCallDecision(ToolCallDecisionType.ALLOW, pending.arguments(), null, pending.requestMetadata())
-                        : toolCallInterceptors.before(originalRequest, context);
+                        : underFence(state, () -> toolCallInterceptors.before(originalRequest, context));
                 toolScope.verify(interceptorDecision.metadata());
                 Map<String, Object> effectiveArguments = interceptorDecision.arguments();
                 if (interceptorDecision.type() == ToolCallDecisionType.REQUIRE_APPROVAL) {
@@ -730,7 +730,8 @@ public final class EmbeddedAgentRuntime implements AgentRuntime, AgentToolContin
                             confirmCurrent(state);
                             return executor.execute(effectiveRequest, context);
                         });
-                toolResult = toolCallInterceptors.after(effectiveRequest, toolResult, context);
+                ToolCallResult received = toolResult;
+                toolResult = underFence(state, () -> toolCallInterceptors.after(effectiveRequest, received, context));
                 toolCalls.add(new ToolCall(call.id(), call.toolName(), effectiveArguments,
                         toolResult.output(), toolResult.errorCode(), toolResult.errorMessage(), toolStart, Instant.now()));
                 if (!toolResult.success()) {
@@ -870,7 +871,10 @@ public final class EmbeddedAgentRuntime implements AgentRuntime, AgentToolContin
         var progress = new com.unfurl.foundry.substrate.ports.CorrectionProgress(state.tenantId, state.runId, phase.id(),
                 attempt, policy.maxAttempts(), policy.maxDurationMillis(), policy.exhaustionAction().name(), started,
                 status, issues.stream().map(ValidationIssue::code).toList());
-        correctionObserver.save(progress, context);
+        underFence(state, () -> {
+            correctionObserver.save(progress, context);
+            return null;
+        });
         state.corrections.put(phase.id(), progress);
     }
 
@@ -1766,6 +1770,18 @@ public final class EmbeddedAgentRuntime implements AgentRuntime, AgentToolContin
         eventSink.publish(new AgentEvent(UUID.randomUUID().toString(), Instant.now(), run.agentId(), run.runId(),
                 null, run.tenantId(), context == null ? null : context.userId(),
                 context == null ? null : context.correlationId(), null, type, payload), context);
+    }
+
+/**
+ * Guarded action: runs a host hook of this run (a tool-call interceptor or the correction observer) under the run's
+ * writer fence when the run is fenced, so the evidence the host records from it is refused, with nothing written, once
+ * another holder has taken the run over; an unfenced run calls the hook directly. A hook makes no external send, so the
+ * fence lock never spans one.
+ *
+ * @throws ActivationFencedException when the run's writer fence is no longer current
+ */
+    private <T> T underFence(State state, java.util.function.Supplier<T> hook) {
+        return state.fence == null ? hook.get() : fencing.whileCurrent(state.tenantId, state.runId, state.fence, hook);
     }
 
 /**

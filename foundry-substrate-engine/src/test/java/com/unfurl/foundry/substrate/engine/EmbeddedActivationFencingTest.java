@@ -202,6 +202,58 @@ class EmbeddedActivationFencingTest {
         assertThat(unfencedCalls).isNotEmpty().allSatisfy(call -> assertThat(call.writer()).isNull());
     }
 
+    /**
+     * The host hooks of a fenced run (tool-call interceptors before and after, the correction observer) run inside the
+     * guarded action with the run's writer fence, so a host's evidence written from them is fenced; an unfenced run's
+     * hooks run outside any guarded action.
+     */
+    @ParameterizedTest
+    @EnumSource(Fencing.class)
+    void hostHooksOfAFencedRunRunUnderItsFence(Fencing kind) {
+        CountingFencing counting = new CountingFencing(kind.create());
+        ActivationFence fence = takeOver(counting, "act");
+        HookRecorder fenced = new HookRecorder(counting, null);
+        AgentRunState run = hookRuntime(fenced, counting)
+                .start(new AgentStartRequest(agent("worker", List.of("lookup"), List.of(), null),
+                        Map.of("prompt", "go"), CONTEXT, RUN, fence));
+
+        assertThat(run.status()).isEqualTo(AgentRunStatus.COMPLETED);
+        assertThat(fenced.observed).containsKeys("before", "after", "correction")
+                .allSatisfy((hook, writer) -> assertThat(writer).as(hook).isEqualTo(Optional.of(fence)));
+
+        CountingFencing unfencedCounting = new CountingFencing(kind.create());
+        HookRecorder unfenced = new HookRecorder(unfencedCounting, null);
+        AgentRunState plain = hookRuntime(unfenced, unfencedCounting)
+                .start(AgentStartRequest.of(agent("worker", List.of("lookup"), List.of(), null),
+                        Map.of("prompt", "go"), CONTEXT));
+
+        assertThat(plain.status()).isEqualTo(AgentRunStatus.COMPLETED);
+        assertThat(unfenced.observed).containsKeys("before", "after", "correction")
+                .allSatisfy((hook, writer) -> assertThat(writer).as(hook).isEmpty());
+        assertThat(unfencedCounting.guarded).hasValue(0);
+    }
+
+    /**
+     * A holder taken over while its tool runs records nothing more from its hooks: the interceptor's {@code after} is
+     * refused before it runs, the run fails for that holder with {@code ACTIVATION_FENCED}, and no correction progress is
+     * recorded.
+     */
+    @ParameterizedTest
+    @EnumSource(Fencing.class)
+    void hooksOfAStaleHolderRecordNothing(Fencing kind) {
+        CountingFencing counting = new CountingFencing(kind.create());
+        ActivationFence a = takeOver(counting, "act");
+        HookRecorder recorder = new HookRecorder(counting, () -> takeOver(counting, "act"));
+
+        assertThatThrownBy(() -> hookRuntime(recorder, counting)
+                .start(new AgentStartRequest(agent("worker", List.of("lookup"), List.of(), null),
+                        Map.of("prompt", "go"), CONTEXT, RUN, a)))
+                .isInstanceOf(ActivationFencedException.class);
+
+        assertThat(recorder.observed).containsOnlyKeys("before");
+        assertThat(counting.fence("tenant", RUN).orElseThrow().token()).isGreaterThan(a.token());
+    }
+
     /** The same definition and input reattach to the existing run; a different input under that id is a conflict. */
     @Test
     void idempotentStartReturnsTheRunOrRefusesAConflict() {
@@ -315,6 +367,64 @@ class EmbeddedActivationFencingTest {
     }
 
     /**
+     * Fixture Factory: a runtime whose model calls the tool {@code lookup} once and then replies, with the recorder's
+     * interceptor and correction observer bound and a pass-through boundary.
+     */
+    private static EmbeddedAgentRuntime hookRuntime(HookRecorder recorder, ActivationFencing fencing) {
+        ExternalCallBoundary direct = new ExternalCallBoundary() {
+            /** Pass-through boundary: invokes the call once. */
+            @Override public <T> T invoke(Call call, Supplier<T> invocation) {
+                return invocation.get();
+            }
+        };
+        return new EmbeddedAgentRuntime(new StaticProviderRegistry().registerModel("model",
+                new ScriptedModelProvider(List.of(new ModelResponse(Message.assistant("look"),
+                        List.of(new ModelToolCall("provider-1", "lookup", Map.of())), "tool_use", ModelUsage.zero(),
+                        Map.of()), reply("done")))),
+                tools(Map.of("lookup", (request, context) -> {
+                    recorder.duringTool.run();
+                    return ToolCallResult.success(Map.of("found", true));
+                })),
+                null, (cost, context) -> com.unfurl.foundry.substrate.guardrail.GuardrailDecision.allow(),
+                (tool, args, context) -> com.unfurl.foundry.substrate.guardrail.PermissionDecision.allow(),
+                (event, context) -> { }, new PromptAssembler(), new DataReferenceResolver(), new AgentDefinitionValidator(),
+                new EmbeddedFixtures.RecordingStore(), Map.of(), new ToolCallInterceptorChain(List.of(recorder)), null, null,
+                direct, ModelRequestProjector.identity(), recorder::correction, null, InputPolicyRegistry.none(), fencing);
+    }
+
+    /**
+     * Recording interceptor and correction observer: notes, for each hook the engine calls, the writer fence of the
+     * guarded action it ran inside (empty when it ran outside one); {@code duringTool} runs while the tool executes.
+     */
+    static final class HookRecorder implements ToolCallInterceptor {
+        final Map<String, Optional<ActivationFence>> observed = new java.util.concurrent.ConcurrentHashMap<>();
+        final Runnable duringTool;
+        private final CountingFencing fencing;
+
+        HookRecorder(CountingFencing fencing, Runnable duringTool) {
+            this.fencing = fencing;
+            this.duringTool = duringTool == null ? () -> { } : duringTool;
+        }
+
+        /** Interceptor: records the guarded scope, then allows the call unchanged. */
+        @Override public ToolCallDecision before(ToolCallRequest request, ExecutionContext context) {
+            observed.put("before", Optional.ofNullable(fencing.inside.get()));
+            return ToolCallDecision.allow(request.arguments());
+        }
+
+        /** Interceptor: records the guarded scope, then returns the result unchanged. */
+        @Override public ToolCallResult after(ToolCallRequest request, ToolCallResult result, ExecutionContext context) {
+            observed.put("after", Optional.ofNullable(fencing.inside.get()));
+            return result;
+        }
+
+        /** Correction observer: records the guarded scope of the progress save. */
+        void correction(com.unfurl.foundry.substrate.ports.CorrectionProgress progress, ExecutionContext context) {
+            observed.put("correction", Optional.ofNullable(fencing.inside.get()));
+        }
+    }
+
+    /**
      * Decorator: a fencing implementation other than {@link InMemoryActivationFencing}, forwarding the port's abstract
      * operations and inheriting {@code requireCurrent} from the port's default, as a durable host's store may.
      */
@@ -335,10 +445,14 @@ class EmbeddedActivationFencingTest {
         }
     }
 
-    /** Recording Decorator: counts guarded actions and the writers they ran for. */
+    /**
+     * Recording Decorator: counts guarded actions and the writers they ran for, and exposes the writer of the guarded
+     * action the current thread is inside (null outside one).
+     */
     static final class CountingFencing implements ActivationFencing {
         final AtomicInteger guarded = new AtomicInteger();
         final List<ActivationFence> writers = new CopyOnWriteArrayList<>();
+        final ThreadLocal<ActivationFence> inside = new ThreadLocal<>();
         private final ActivationFencing delegate;
 
         CountingFencing(ActivationFencing delegate) {
@@ -359,7 +473,16 @@ class EmbeddedActivationFencingTest {
         @Override public <T> T whileCurrent(String tenantId, String runId, ActivationFence writer, Supplier<T> action) {
             guarded.incrementAndGet();
             writers.add(writer);
-            return delegate.whileCurrent(tenantId, runId, writer, action);
+            return delegate.whileCurrent(tenantId, runId, writer, () -> {
+                ActivationFence outer = inside.get();
+                inside.set(writer);
+                try {
+                    return action.get();
+                } finally {
+                    if (outer == null) inside.remove();
+                    else inside.set(outer);
+                }
+            });
         }
     }
 

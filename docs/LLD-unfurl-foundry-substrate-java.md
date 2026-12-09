@@ -1009,7 +1009,10 @@ here stays neutral: no persistence, transport or product code enters this reposi
   call boundary, the embedded form of pre-send confirmation) compares the run's writer fence with the current one under
   the same lock and raises `ActivationFencedException` when it is stale. A stale writer therefore never commits state
   and never begins a send; a send already past that check completes once and is never repeated by the new holder, who
-  receives the existing run (step 3). A tool continuation (`continueTool`) of a fenced run continues as the run's
+  receives the existing run (step 3). The host hooks a fenced run calls during its execution, the tool-call
+  interceptors (`before` and `after`) and the correction-progress observer, run inside `whileCurrent` with the run's
+  writer fence, so the evidence a host records from them is refused, with nothing written, once the run has been taken
+  over; a hook makes no external send (it decides over host state). An unfenced run calls them as before. A tool continuation (`continueTool`) of a fenced run continues as the run's
   current holder, read from the `ActivationFencing` port (so a continuation assembled by a new engine instance, as a
   durable host does, stays fenced): the host serializes continuations of one run.
 
