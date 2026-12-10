@@ -1078,6 +1078,47 @@ fixtures recorded before the change.
 `DELEGATION_COMPLETED`. Payloads stay metadata-only: policy reference, decision kind, redacted paths with their rules,
 worker reference, child run id and activation id.
 
+### Validation issues (build-spec slice 10, implemented 2026-12-09; Foundry Phase 10 slice 3)
+
+Foundry's dry-run validate route (Foundry LLD-agent-configurator-and-console 10.1) answers every problem of a draft
+with the element it concerns, so the Configurator can show it on that element. The validator therefore reports its
+findings as data, not only as one exception message.
+
+- **`AgentDefinitionIssue(String code, String path, String message)`** (Value Object, domain). `code` is a stable
+  upper-case code, `path` an RFC 6901 JSON Pointer into the definition's JSON form (`""` is the whole definition), and
+  `message` a sentence without the code. All three are required.
+- **`AgentDefinitionValidator.issues(AgentDefinition)`** (Notification: collects, never throws) returns every issue in
+  a fixed order: phase ids, dependencies, edges, references, agent tools, input policies, cycles. That is the order
+  `validate` has always reported in. `validate(AgentDefinition)` throws `IllegalArgumentException("Invalid agent
+  definition: " + "; "-joined "<code>: <message>")` when `issues` is not empty, so every existing caller and its
+  refusal are unchanged. The coded messages of slice 8 keep their exact text, and the earlier uncoded ones now start
+  with their code.
+
+  | Code | Path | Issue |
+  |---|---|---|
+  | `PHASE_ID_INVALID` | `/phases/{i}/id` | the id is missing or does not match `^[a-zA-Z_][a-zA-Z0-9_-]*$` |
+  | `PHASE_ID_DUPLICATE` | `/phases/{i}/id` | a later phase repeats an id |
+  | `PHASES_REQUIRED` | `/phases` | no phase |
+  | `PHASE_DEPENDENCY_UNKNOWN` | `/phases/{i}/dependencies/{j}` | a dependency names no phase |
+  | `EDGE_PHASE_UNKNOWN` | `/edges/{i}/from`, `/edges/{i}/to` | an edge end names no phase |
+  | `MODEL_REF_UNDECLARED` | `/defaultModelRef`, `/phases/{i}/modelRef` | `metadata.modelRefs` is declared and does not list the model |
+  | `PROMPT_TEMPLATE_REF_UNDECLARED` | `/phases/{i}/promptTemplateRef` | `metadata.promptTemplateRefs` is declared and does not list the template |
+  | `TOOL_REF_UNDECLARED` | `/phases/{i}/allowedToolRefs/{j}` | `toolRefs` is declared and does not list the tool |
+  | `AGENT_TOOL_REF_INVALID` | where the reference is first declared: `/toolRefs/{j}` or `/phases/{i}/allowedToolRefs/{j}` | an `agent:` reference that is not exactly pinned |
+  | `AGENT_TOOL_SELF_REFERENCE` | as above | the agent names itself |
+  | `DELEGATION_POLICY_REQUIRED` | `/delegationPolicy` | agent tools without a delegation bound |
+  | `INPUT_POLICY_REF_INVALID` | `/inputPolicyRefs/{i}` | a blank or repeated policy reference |
+  | `PHASE_CYCLE` | `/phases` | dependencies and edges form a cycle |
+
+  An agent-tool reference declared in several places is reported once, at its first declaration (`toolRefs` first,
+  then each phase in order), as before. Paths use indices, never ids: an id can be any text, and the index is what a
+  caller holding the JSON can always find again. Pointer segments are escaped as RFC 6901 requires (`~0`, `~1`).
+- **Not covered here.** Value rules enforced by the records' own constructors (for example `maxToolIterations >= 0`, a
+  correction policy's duration, a budget's ceilings, `DelegationPolicy.maxDepth >= 1`) fail while a definition is
+  built from JSON, before there is a definition to validate. The host reports that failure at the path its JSON reader
+  gives (Foundry LLD-agent-configurator-and-console 10.1). Whether references resolve (tools, prompts, models, agents,
+  input policies) is the host's check.
+
 ## Implementation Sequence
 
 1. Create the Maven multi-module skeleton, centralized dependency/plugin management, JDK 21 compiler settings, coordinated publishing version, Maven Enforcer rules, ArchUnit baseline, and the dependency on `unfurl-substrate` (+ `unfurl-dcp` for the `offers` module only).
