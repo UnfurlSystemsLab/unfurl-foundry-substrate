@@ -22,6 +22,14 @@ import com.unfurl.foundry.substrate.model.ModelToolCall;
 import com.unfurl.foundry.substrate.model.ModelTurnOutcome;
 import com.unfurl.foundry.substrate.ports.AgentEventSink;
 import com.unfurl.foundry.substrate.ports.AgentRuntime;
+import com.unfurl.foundry.substrate.ports.AgentStartRequest;
+import com.unfurl.foundry.substrate.ports.ActivationFencing;
+import com.unfurl.foundry.substrate.ports.InputPolicy;
+import com.unfurl.foundry.substrate.ports.InputPolicyDecision;
+import com.unfurl.foundry.substrate.ports.InputPolicyRegistry;
+import com.unfurl.foundry.substrate.ports.InputPolicyRequest;
+import com.unfurl.foundry.substrate.delegation.ActivationFence;
+import com.unfurl.foundry.substrate.delegation.ActivationFencedException;
 import com.unfurl.foundry.substrate.ports.AgentToolContinuation;
 import com.unfurl.foundry.substrate.ports.SuspendedToolExecutor;
 import com.unfurl.foundry.substrate.runstate.ToolSuspension;
@@ -99,6 +107,14 @@ public final class EmbeddedAgentRuntime implements AgentRuntime, AgentToolContin
     private final ExternalCallBoundary externalCallBoundary;
     private final com.unfurl.foundry.substrate.ports.ModelRequestProjector modelRequestProjector;
     private final Map<String, PromptTemplate> templates;
+    private final InputPolicyRegistry inputPolicies;
+    private final ActivationFencing fencing;
+    /**
+     * Start identity (definition and the caller's input) of each fenced run, keyed by tenant key and run id, compared
+     * by structural equality for the create-if-absent start. Kept in memory beside the in-memory run store only; it is
+     * never written to run state.
+     */
+    private final ConcurrentHashMap<String, StartIdentity> startIdentities = new ConcurrentHashMap<>();
 
 /**
  * Constructs EmbeddedAgentRuntime with the dependencies or value fields required by this component and preserves constructor validation invariants.
@@ -239,6 +255,34 @@ public final class EmbeddedAgentRuntime implements AgentRuntime, AgentToolContin
             com.unfurl.foundry.substrate.ports.CorrectionProgressObserver correctionObserver,
             com.unfurl.foundry.substrate.ports.ModelStreamObserver streamObserver
     ) {
+        this(providerRegistry, toolRegistry, ragRetriever, costGuardrail, permissionBridge, eventSink, promptAssembler,
+                resolver, validator, store, templates, toolCallInterceptors, outputSchemaValidator,
+                semanticValidatorRegistry, externalCallBoundary, modelRequestProjector, correctionObserver, streamObserver,
+                InputPolicyRegistry.none(), new InMemoryActivationFencing());
+    }
+
+    /**
+     * Ports and Adapters constructor with input policies and activation fencing: as above, plus the
+     * {@link InputPolicyRegistry} that resolves each agent's {@code inputPolicyRefs} (an agent declaring one the registry
+     * cannot resolve fails {@code INPUT_POLICY_UNBOUND}) and the {@link ActivationFencing} whose guarded action
+     * ({@link ActivationFencing#whileCurrent}) covers the create-if-absent start and every write of a fenced run: an
+     * {@link InMemoryActivationFencing} for an embedded host, the host's durable fence store otherwise. Share that
+     * fencing with the
+     * {@link DelegatingAgentTool}s of the same host so their takeovers and this runtime's checks agree.
+     */
+    public EmbeddedAgentRuntime(
+            ProviderRegistry providerRegistry, ToolRegistry toolRegistry, RagRetriever ragRetriever,
+            CostGuardrail costGuardrail, PermissionBridge permissionBridge, AgentEventSink eventSink,
+            PromptAssembler promptAssembler, DataReferenceResolver resolver, AgentDefinitionValidator validator,
+            AgentRunStore store, Map<String, PromptTemplate> templates, ToolCallInterceptorChain toolCallInterceptors,
+            OutputSchemaValidator outputSchemaValidator, SemanticValidatorRegistry semanticValidatorRegistry,
+            ExternalCallBoundary externalCallBoundary, com.unfurl.foundry.substrate.ports.ModelRequestProjector modelRequestProjector,
+            com.unfurl.foundry.substrate.ports.CorrectionProgressObserver correctionObserver,
+            com.unfurl.foundry.substrate.ports.ModelStreamObserver streamObserver,
+            InputPolicyRegistry inputPolicies, ActivationFencing fencing
+    ) {
+        this.inputPolicies = Objects.requireNonNull(inputPolicies, "input policy registry is required (InputPolicyRegistry.none() for none)");
+        this.fencing = Objects.requireNonNull(fencing, "activation fencing is required");
         this.streamObserver = streamObserver;
         this.correctionObserver = Objects.requireNonNull(correctionObserver, "correction observer is required");
         this.providerRegistry = providerRegistry;
@@ -295,14 +339,58 @@ public final class EmbeddedAgentRuntime implements AgentRuntime, AgentToolContin
     }
 
 /**
- * Performs the start operation for this component, translating validated inputs into the domain result expected by callers.
+ * Starts a run under a freshly minted id: validates the definition, applies its input policies, then schedules
+ * phases. An input policy's refusal (or an unbound policy) fails the run before any model call.
  */
     @Override
     public AgentRunState start(AgentDefinition agent, Map<String, Object> input, ExecutionContext context) {
         validator.validate(agent);
-        String runId = UUID.randomUUID().toString();
-        Instant now = Instant.now();
+        Opened opened = open(agent, input, context, UUID.randomUUID().toString(), null);
+        return run(opened, context);
+    }
 
+/**
+ * Idempotent start of an activation's child run (substrate LLD, create-if-absent). Without a run id this is the
+ * ordinary start. With one, under the run's fence lock: a writer whose fence is not current is refused
+ * ({@link ActivationFencedException}); an unknown run is created under exactly that id and run with the request's
+ * fence; a run started with the same definition and input is returned as it stands, without executing again (the
+ * embedded runtime has no journal to recover it from, so a non-terminal state is the caller's to treat as
+ * unresolved); any other run under that id is {@code CHILD_RUN_CONFLICT}.
+ */
+    @Override
+    public AgentRunState start(AgentStartRequest request) {
+        Objects.requireNonNull(request, "start request is required");
+        if (!request.hasRunId()) return start(request.agent(), request.input(), request.context());
+        validator.validate(request.agent());
+        ExecutionContext context = request.context();
+        String tenantId = context.tenantId();
+        String key = ActivationFencing.tenantKey(tenantId) + "\n" + request.runId();
+        StartIdentity identity = new StartIdentity(request.agent(), request.input());
+        Object prepared = fencing.whileCurrent(tenantId, request.runId(), request.fence(), () -> {
+            StartIdentity existing = startIdentities.get(key);
+            if (existing != null) {
+                if (!existing.equals(identity)) {
+                    throw new IllegalStateException(CHILD_RUN_CONFLICT + ": run " + request.runId()
+                            + " exists with a different definition or input");
+                }
+                return store.load(request.runId(), context).orElseThrow(() -> new IllegalStateException(
+                        "fenced run " + request.runId() + " has a start identity but no state"));
+            }
+            startIdentities.put(key, identity);
+            return open(request.agent(), request.input(), context, request.runId(), request.fence());
+        });
+        if (prepared instanceof AgentRunState existing) return existing;
+        return run((Opened) prepared, context);
+    }
+
+/**
+ * Factory: creates and saves the first RUNNING snapshot of a run after its input policies, under the given id and
+ * writer fence (null for an unfenced run). A refused or unbound policy leaves the run's input empty and records the
+ * failure for {@link #run} to commit, so a refused value is never written to run state.
+ */
+    private Opened open(AgentDefinition agent, Map<String, Object> input, ExecutionContext context, String runId,
+                        ActivationFence fence) {
+        PolicyOutcome policies = applyInputPolicies(agent, input == null ? Map.of() : Map.copyOf(input), context);
         Map<String, AgentPhaseState> phaseStates = new LinkedHashMap<>();
         for (AgentPhase phase : agent.phases()) {
             phaseStates.put(phase.id(), AgentPhaseState.pending(phase.id()));
@@ -313,15 +401,69 @@ public final class EmbeddedAgentRuntime implements AgentRuntime, AgentToolContin
         }
         attribution.put("runId", runId);
         attribution.put("agentId", agent.id());
-
         State state = new State(
                 context == null ? null : context.tenantId(),
-                runId, agent, input == null ? Map.of() : Map.copyOf(input),
-                phaseStates, CostAccounting.empty(attribution), now);
+                runId, agent, policies.failed() ? Map.of() : policies.input(),
+                phaseStates, CostAccounting.empty(attribution), Instant.now());
+        state.fence = fence;
         save(state, AgentRunStatus.RUNNING, context);
-        emit(context, state, null, AgentEventType.AGENT_STARTED, Map.of("agentId", agent.id()));
+        return new Opened(state, policies);
+    }
 
+/**
+ * Template Method: publishes the start and the input-policy events of an opened run, then either fails it with the
+ * policy's code or schedules its phases.
+ */
+    private AgentRunState run(Opened opened, ExecutionContext context) {
+        State state = opened.state();
+        emit(context, state, null, AgentEventType.AGENT_STARTED, Map.of("agentId", state.agent.id()));
+        opened.policies().events().forEach(event -> emit(context, state, null, event.type(), event.payload()));
+        if (opened.policies().failed()) {
+            AgentRunState failed = save(state, AgentRunStatus.FAILED, context,
+                    opened.policies().errorCode(), opened.policies().errorMessage());
+            emitRun(context, failed, AgentEventType.AGENT_FAILED, Map.of("inputPolicy", opened.policies().errorCode()));
+            return failed;
+        }
         return runScheduler(state, context);
+    }
+
+/**
+ * Chain of Responsibility driver: resolves every declared input policy (any unresolved → {@code INPUT_POLICY_UNBOUND},
+ * before any is evaluated), then evaluates them in order, each over the previous one's output. The first
+ * {@code DENY} stops the chain ({@code INPUT_POLICY_DENIED}). Events carry only the policy reference, the decision
+ * and redactions as paths and rules.
+ */
+    private PolicyOutcome applyInputPolicies(AgentDefinition agent, Map<String, Object> input, ExecutionContext context) {
+        if (agent.inputPolicyRefs().isEmpty()) return PolicyOutcome.passed(input, List.of());
+        List<InputPolicy> resolved = new ArrayList<>();
+        for (String policyRef : agent.inputPolicyRefs()) {
+            var policy = inputPolicies.resolve(policyRef, context);
+            if (policy.isEmpty()) {
+                return PolicyOutcome.failed("INPUT_POLICY_UNBOUND",
+                        "Input policy is not bound in this composition: " + policyRef, List.of());
+            }
+            resolved.add(policy.get());
+        }
+        List<PolicyEvent> events = new ArrayList<>();
+        Map<String, Object> current = input;
+        for (int index = 0; index < resolved.size(); index++) {
+            String policyRef = agent.inputPolicyRefs().get(index);
+            InputPolicyDecision decision = Objects.requireNonNull(
+                    resolved.get(index).evaluate(new InputPolicyRequest(agent.agentRef(), current), context),
+                    "input policy returned no decision: " + policyRef);
+            if (decision.kind() == InputPolicyDecision.Kind.DENY) {
+                events.add(new PolicyEvent(AgentEventType.INPUT_POLICY_DENIED,
+                        Map.of("policyRef", policyRef, "decision", decision.kind().name(), "code", decision.code())));
+                return PolicyOutcome.failed("INPUT_POLICY_DENIED",
+                        sanitizeDiagnostic("Input refused by policy " + policyRef + ": " + decision.message()), events);
+            }
+            if (decision.kind() == InputPolicyDecision.Kind.TRANSFORM) current = decision.input();
+            events.add(new PolicyEvent(AgentEventType.INPUT_POLICY_APPLIED, Map.of(
+                    "policyRef", policyRef, "decision", decision.kind().name(),
+                    "redactions", decision.redactions().stream()
+                            .map(redaction -> Map.of("path", redaction.path(), "rule", redaction.rule())).toList())));
+        }
+        return PolicyOutcome.passed(current, events);
     }
 
 /**
@@ -358,6 +500,9 @@ public final class EmbeddedAgentRuntime implements AgentRuntime, AgentToolContin
             throw new IllegalStateException("tool continuation snapshot is not current");
         State state = new State(waiting.tenantId(), waiting.runId(), definition, waiting.agentInput(),
                 new LinkedHashMap<>(waiting.phases()), waiting.cost(), waiting.createdAt());
+        // A fenced run continues as its current holder, read from the fencing port so a continuation assembled by a new
+        // engine instance (a durable host's) stays fenced; the host serializes continuations of one run.
+        state.fence = fencing.fence(waiting.tenantId(), waiting.runId()).orElse(null);
         // This SPI handles a tool wait before output validation. The host must reject any already-started correction recovery.
         var messages = new ArrayList<>(saved.messages());
         var calls = new ArrayList<>(saved.toolCalls());
@@ -534,7 +679,7 @@ public final class EmbeddedAgentRuntime implements AgentRuntime, AgentToolContin
                         call.id(), call.toolName(), call.arguments(), toolScope.metadata());
                 ToolCallDecision interceptorDecision = retained
                         ? new ToolCallDecision(ToolCallDecisionType.ALLOW, pending.arguments(), null, pending.requestMetadata())
-                        : toolCallInterceptors.before(originalRequest, context);
+                        : underFence(state, () -> toolCallInterceptors.before(originalRequest, context));
                 toolScope.verify(interceptorDecision.metadata());
                 Map<String, Object> effectiveArguments = interceptorDecision.arguments();
                 if (interceptorDecision.type() == ToolCallDecisionType.REQUIRE_APPROVAL) {
@@ -580,9 +725,13 @@ public final class EmbeddedAgentRuntime implements AgentRuntime, AgentToolContin
                         ? java.util.Objects.requireNonNull(pendingExecutor.execute(pending, effectiveRequest, context), "suspended tool executor returned no result")
                         : externalCallBoundary.invoke(new ExternalCallBoundary.Call(
                         state.tenantId, state.runId, toolScope.toolCallId(),
-                        ExternalCallBoundary.Kind.TOOL, call.toolName(), effectiveRequest),
-                        () -> executor.execute(effectiveRequest, context));
-                toolResult = toolCallInterceptors.after(effectiveRequest, toolResult, context);
+                        ExternalCallBoundary.Kind.TOOL, call.toolName(), effectiveRequest, writer(state)),
+                        () -> {
+                            confirmCurrent(state);
+                            return executor.execute(effectiveRequest, context);
+                        });
+                ToolCallResult received = toolResult;
+                toolResult = underFence(state, () -> toolCallInterceptors.after(effectiveRequest, received, context));
                 toolCalls.add(new ToolCall(call.id(), call.toolName(), effectiveArguments,
                         toolResult.output(), toolResult.errorCode(), toolResult.errorMessage(), toolStart, Instant.now()));
                 if (!toolResult.success()) {
@@ -722,7 +871,10 @@ public final class EmbeddedAgentRuntime implements AgentRuntime, AgentToolContin
         var progress = new com.unfurl.foundry.substrate.ports.CorrectionProgress(state.tenantId, state.runId, phase.id(),
                 attempt, policy.maxAttempts(), policy.maxDurationMillis(), policy.exhaustionAction().name(), started,
                 status, issues.stream().map(ValidationIssue::code).toList());
-        correctionObserver.save(progress, context);
+        underFence(state, () -> {
+            correctionObserver.save(progress, context);
+            return null;
+        });
         state.corrections.put(phase.id(), progress);
     }
 
@@ -1032,6 +1184,8 @@ public final class EmbeddedAgentRuntime implements AgentRuntime, AgentToolContin
                         phase, resolvedInput, messages, "MODEL_PROVIDER_ERROR",
                         "Model provider returned an unrecognized or error completion outcome", started);
             };
+        } catch (ActivationFencedException fenced) {
+            throw fenced; // a stale holder stops; it never records a failure it did not cause
         } catch (RuntimeException ex) {
             return ModelCallOutcome.failure(failedPhase(
                     phase.id(),
@@ -1095,8 +1249,11 @@ public final class EmbeddedAgentRuntime implements AgentRuntime, AgentToolContin
                         callMetadata), context);
         ModelResponse response = structuredToolCalls(externalCallBoundary.invoke(new ExternalCallBoundary.Call(
                 state.tenantId, state.runId, callId,
-                ExternalCallBoundary.Kind.PROVIDER, modelRef, request),
-                () -> invokeProvider(provider, request, context, state.runId, phase.id(), callId)));
+                ExternalCallBoundary.Kind.PROVIDER, modelRef, request, writer(state)),
+                () -> {
+                    confirmCurrent(state);
+                    return invokeProvider(provider, request, context, state.runId, phase.id(), callId);
+                }));
         emit(context, state, phase.id(), AgentEventType.MODEL_INVOKED, Map.of("modelRef", String.valueOf(modelRef)));
         long prompt = response.usage().promptTokens();
         long completion = response.usage().completionTokens();
@@ -1574,7 +1731,15 @@ public final class EmbeddedAgentRuntime implements AgentRuntime, AgentToolContin
         AgentRunState run = new AgentRunState(state.tenantId, state.runId, state.agent.id(), state.agent.version(),
                 status, state.agentInput, new LinkedHashMap<>(state.phases), state.cost, errorCode, errorMessage,
                 state.createdAt, Instant.now());
-        store.save(run, context);
+        if (state.fence == null) {
+            store.save(run, context);
+        } else {
+            // Fenced write: refused, with nothing saved, once another holder has taken the run over.
+            fencing.whileCurrent(state.tenantId, state.runId, state.fence, () -> {
+                store.save(run, context);
+                return null;
+            });
+        }
         return run;
     }
 
@@ -1605,6 +1770,61 @@ public final class EmbeddedAgentRuntime implements AgentRuntime, AgentToolContin
         eventSink.publish(new AgentEvent(UUID.randomUUID().toString(), Instant.now(), run.agentId(), run.runId(),
                 null, run.tenantId(), context == null ? null : context.userId(),
                 context == null ? null : context.correlationId(), null, type, payload), context);
+    }
+
+/**
+ * Guarded action: runs a host hook of this run (a tool-call interceptor or the correction observer) under the run's
+ * writer fence when the run is fenced, so the evidence the host records from it is refused, with nothing written, once
+ * another holder has taken the run over; an unfenced run calls the hook directly. A hook makes no external send, so the
+ * fence lock never spans one.
+ *
+ * @throws ActivationFencedException when the run's writer fence is no longer current
+ */
+    private <T> T underFence(State state, java.util.function.Supplier<T> hook) {
+        return state.fence == null ? hook.get() : fencing.whileCurrent(state.tenantId, state.runId, state.fence, hook);
+    }
+
+/**
+ * Pre-send confirmation (embedded form): immediately before an external send of a fenced run, refuses a writer whose
+ * fence is no longer current, so a stale holder never begins a send.
+ */
+    private void confirmCurrent(State state) {
+        if (state.fence != null) fencing.requireCurrent(state.tenantId, state.runId, state.fence);
+    }
+
+/**
+ * Factory: the writer of an external call of this run, so a durable boundary can fence the call's intent and confirm
+ * the writer before the send (Foundry LLD 5.5); null for an unfenced run.
+ */
+    private static ExternalCallBoundary.Writer writer(State state) {
+        return state.fence == null ? null : new ExternalCallBoundary.Writer(state.runId, state.fence);
+    }
+
+    /** Value Object: the identity a fenced run was started with, compared structurally by the idempotent start. */
+    private record StartIdentity(AgentDefinition agent, Map<String, Object> input) {
+    }
+
+    /** Value Object: a created run and the outcome of its input policies, not yet published. */
+    private record Opened(State state, PolicyOutcome policies) {
+    }
+
+    /** Value Object: one input-policy event to publish after AGENT_STARTED. */
+    private record PolicyEvent(AgentEventType type, Map<String, Object> payload) {
+    }
+
+    /** Value Object: the effective input after the input-policy chain, or the failure that ends the run. */
+    private record PolicyOutcome(Map<String, Object> input, String errorCode, String errorMessage, List<PolicyEvent> events) {
+        static PolicyOutcome passed(Map<String, Object> input, List<PolicyEvent> events) {
+            return new PolicyOutcome(input, null, null, List.copyOf(events));
+        }
+
+        static PolicyOutcome failed(String code, String message, List<PolicyEvent> events) {
+            return new PolicyOutcome(Map.of(), code, message, List.copyOf(events));
+        }
+
+        boolean failed() {
+            return errorCode != null;
+        }
     }
 
     /** Value object: parsed equality or inequality route condition. */
@@ -1685,6 +1905,8 @@ public final class EmbeddedAgentRuntime implements AgentRuntime, AgentToolContin
         final Map<String, AgentPhaseState> phases;
         CostAccounting cost;
         final Instant createdAt;
+        /** The writer fence of an activation's child run; null for an unfenced run. */
+        ActivationFence fence;
 
         State(String tenantId, String runId, AgentDefinition agent, Map<String, Object> agentInput,
               Map<String, AgentPhaseState> phases, CostAccounting cost, Instant createdAt) {

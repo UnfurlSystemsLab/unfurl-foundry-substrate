@@ -10,6 +10,8 @@ import com.unfurl.foundry.substrate.failure.StructuredFailure;
 import com.unfurl.foundry.substrate.ports.AgentDefinitionResolver;
 import com.unfurl.foundry.substrate.ports.AgentDelegate;
 import com.unfurl.foundry.substrate.ports.AgentRuntime;
+import com.unfurl.foundry.substrate.ports.AgentStartRequest;
+import com.unfurl.foundry.substrate.delegation.ActivationFencedException;
 import com.unfurl.foundry.substrate.runstate.AgentPhaseState;
 import com.unfurl.foundry.substrate.runstate.AgentRunState;
 import com.unfurl.foundry.substrate.runstate.CostAccounting;
@@ -26,6 +28,11 @@ import java.util.Objects;
 /**
  * Strategy: invokes pinned child agents sequentially with explicit projection, intersected
  * permissions, and the lower ceiling from caller and child budgets.
+ *
+ * <p>An activation request (child run id and fence present) starts the child through the idempotent
+ * {@link AgentRuntime#start(AgentStartRequest)}, so a repeated delegation reattaches to the same child; a stale fence
+ * returns {@code ACTIVATION_FENCED} and a different child under that id {@code CHILD_RUN_CONFLICT}, both as structured
+ * failures. A request with direct {@code input} gives the child exactly that input instead of the objective projection.
  */
 public final class SequentialAgentDelegate implements AgentDelegate {
     private final AgentDefinitionResolver resolver;
@@ -73,17 +80,35 @@ public final class SequentialAgentDelegate implements AgentDelegate {
                 ? declaredTools.stream().filter(request.toolScope()::contains).toList()
                 : declaredTools;
         AgentDefinition narrowedChild = narrowTools(child, effectiveTools);
-        Map<String, Object> childInput = projectedInput(request);
+        Map<String, Object> childInput = request.hasDirectInput() ? request.input() : projectedInput(request);
         Map<String, Object> childMetadata = new LinkedHashMap<>();
         childMetadata.put("agentBudgetPolicy", effectiveBudget);
         if (caller.requestId() != null) childMetadata.put("delegatedByRequestId", caller.requestId());
+        // The delegation depth travels with the chain, so a worker's own agent tools see how deep they already are.
+        Object depth = caller.metadata().get(DelegatingAgentTool.DEPTH_KEY);
+        if (depth != null) childMetadata.put(DelegatingAgentTool.DEPTH_KEY, depth);
         ExecutionContext childContext = new ExecutionContext(
                 caller.tenantId(), caller.userId(), caller.roles(), effectivePermissions,
                 caller.correlationId(), caller.requestId(), caller.traceContext(), childMetadata);
 
         AgentRunState run;
         try {
-            run = runtime.start(narrowedChild, childInput, childContext);
+            run = request.isActivation()
+                    ? runtime.start(new AgentStartRequest(narrowedChild, childInput, childContext,
+                            request.childRunId(), request.fence()))
+                    : runtime.start(narrowedChild, childInput, childContext);
+        } catch (ActivationFencedException fenced) {
+            return failure(ActivationFencedException.CODE, FailureCategory.BUSINESS_RULE, false,
+                    "The activation was taken over by another holder", Map.of(), effectiveBudget,
+                    effectivePermissions, effectiveTools, request);
+        } catch (IllegalStateException conflict) {
+            if (conflict.getMessage() == null || !conflict.getMessage().startsWith(AgentRuntime.CHILD_RUN_CONFLICT)) {
+                return failure("CHILD_RUNTIME_FAILED", FailureCategory.TRANSIENT, true,
+                        "Child runtime failed", Map.of(), effectiveBudget, effectivePermissions, effectiveTools, request);
+            }
+            return failure(AgentRuntime.CHILD_RUN_CONFLICT, FailureCategory.BUSINESS_RULE, false,
+                    "The child run exists with a different definition or input", Map.of(), effectiveBudget,
+                    effectivePermissions, effectiveTools, request);
         } catch (RuntimeException exception) {
             return failure("CHILD_RUNTIME_FAILED", FailureCategory.TRANSIENT, true,
                     "Child runtime failed", Map.of(), effectiveBudget, effectivePermissions, effectiveTools, request);
@@ -91,6 +116,13 @@ public final class SequentialAgentDelegate implements AgentDelegate {
         Map<String, Object> output = lastOutput(narrowedChild, run);
         CostAccounting cost = run.cost() == null ? CostAccounting.empty(Map.of("agentRef", request.agentRef())) : run.cost();
         Map<String, Object> provenance = Map.of("agentRef", request.agentRef(), "runId", run.runId());
+        if (run.status() == com.unfurl.foundry.substrate.runstate.AgentRunStatus.RUNNING) {
+            // An adopted child still running: its outcome is not known here, and none is fabricated.
+            return new AgentDelegationResult(null, new StructuredFailure("CHILD_OUTCOME_UNRESOLVED",
+                    FailureCategory.TRANSIENT, false, null, "The child run has not reached an outcome",
+                    Map.of(), Map.of("status", run.status().name()), provenance), effectiveBudget,
+                    effectivePermissions, effectiveTools, cost, provenance, request.metadata());
+        }
 
         if (run.status() == com.unfurl.foundry.substrate.runstate.AgentRunStatus.WAITING) {
             var pending = run.phases().values().stream()
@@ -132,8 +164,7 @@ public final class SequentialAgentDelegate implements AgentDelegate {
                 phase.ragQueryRef(), phase.input(), phase.outputMapping(), phase.dependencies(),
                 phase.maxToolIterations(), phase.skillRefs(), phase.outputSchemaRef(),
                 phase.semanticValidatorRef(), phase.correctionPolicy())).toList();
-        return new AgentDefinition(child.id(), child.version(), child.metadata(), phases, child.edges(),
-                child.inputSchema(), child.defaultModelRef(), effectiveTools, child.budgetPolicy(), child.skillRefs());
+        return child.withToolsAndPhases(effectiveTools, phases);
     }
 
     /** Projector: constructs the complete and exclusive child input contract. */

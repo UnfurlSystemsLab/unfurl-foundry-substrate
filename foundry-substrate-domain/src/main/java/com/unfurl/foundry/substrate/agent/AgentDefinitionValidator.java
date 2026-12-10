@@ -43,6 +43,8 @@ public final class AgentDefinitionValidator {
         validateDependencies(agent, phasesById.keySet(), errors);
         validateEdges(agent, phasesById.keySet(), errors);
         validateReferences(agent, errors);
+        validateAgentTools(agent, errors);
+        validateInputPolicies(agent, errors);
         validateNoCycles(agent, phasesById.keySet(), errors);
 
         if (!errors.isEmpty()) {
@@ -74,6 +76,47 @@ public final class AgentDefinitionValidator {
                 if (!declaredTools.isEmpty() && !declaredTools.contains(toolRef)) {
                     errors.add("Phase '" + phase.id() + "' allows unknown tool '" + toolRef + "'");
                 }
+            }
+        }
+    }
+
+/**
+ * Agent-tool rules (substrate LLD, Configurator and Console additions): every {@code agent:} reference is exactly
+ * pinned ({@code AGENT_TOOL_REF_INVALID}), never names the agent itself ({@code AGENT_TOOL_SELF_REFERENCE}), and an
+ * agent with any agent tool declares a {@link DelegationPolicy} ({@code DELEGATION_POLICY_REQUIRED}). Whether the
+ * referenced worker exists is the host's check against its definition store; it is not knowable here.
+ */
+    private void validateAgentTools(AgentDefinition agent, List<String> errors) {
+        List<String> declared = AgentToolRef.declaredIn(agent);
+        boolean anyValid = false;
+        for (String toolRef : declared) {
+            var parsed = AgentToolRef.tryParse(toolRef);
+            if (parsed.isEmpty()) {
+                errors.add("AGENT_TOOL_REF_INVALID: agent tool '" + toolRef + "' must be pinned as agent:<id>@<version>");
+                continue;
+            }
+            anyValid = true;
+            if (parsed.get().agentRef().equals(agent.agentRef())) {
+                errors.add("AGENT_TOOL_SELF_REFERENCE: agent '" + agent.agentRef() + "' cannot be its own agent tool");
+            }
+        }
+        if (anyValid && agent.delegationPolicy() == null) {
+            errors.add("DELEGATION_POLICY_REQUIRED: agent '" + agent.agentRef()
+                    + "' declares agent tools and must declare delegationPolicy");
+        }
+    }
+
+/**
+ * Input-policy reference rules: references are non-blank and unique ({@code INPUT_POLICY_REF_INVALID}); order is
+ * meaningful (policies apply in declaration order), so a repeat would apply one policy twice.
+ */
+    private void validateInputPolicies(AgentDefinition agent, List<String> errors) {
+        Set<String> seen = new HashSet<>();
+        for (String policyRef : agent.inputPolicyRefs()) {
+            if (policyRef == null || policyRef.isBlank()) {
+                errors.add("INPUT_POLICY_REF_INVALID: input policy references must not be blank");
+            } else if (!seen.add(policyRef)) {
+                errors.add("INPUT_POLICY_REF_INVALID: input policy '" + policyRef + "' is listed more than once");
             }
         }
     }
