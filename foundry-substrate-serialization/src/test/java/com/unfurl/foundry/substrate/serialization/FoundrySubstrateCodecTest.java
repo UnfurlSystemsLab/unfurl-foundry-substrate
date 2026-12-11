@@ -51,6 +51,42 @@ class FoundrySubstrateCodecTest {
                 .isInstanceOf(UnsupportedOperationException.class);
     }
 
+    /**
+     * Worker waits: an approval suspension encodes without the wait fields, as before; a worker suspension round-trips;
+     * exactly one of approval and wait is set.
+     */
+    @Test void encodesApprovalAndWorkerSuspensions() {
+        var now = java.time.Instant.parse("2026-01-01T00:00:00Z");
+        var call = List.of(new com.unfurl.foundry.substrate.model.ModelToolCall("provider", "agent:w@1", Map.of()));
+        var approvalScope = Map.<String, Object>of("tenantId", "tenant", "agentRunId", "run", "phaseId", "phase",
+                "toolCallId", "attempt", "approvalId", "approval");
+        var approval = new com.unfurl.foundry.substrate.runstate.ToolSuspension("tenant", "run", "phase", "attempt",
+                "approval", "provider", "agent:w@1", Map.of(), approvalScope, "model", 0, 2, call, "batch", now);
+        assertThat(codec.toJson(approval)).doesNotContain("waitKind").doesNotContain("waitReference")
+                .doesNotContain("\"approval\":true");
+        assertThat(approval.isApproval()).isTrue();
+
+        var workerScope = Map.<String, Object>of("tenantId", "tenant", "agentRunId", "run", "phaseId", "phase",
+                "toolCallId", "attempt");
+        var worker = new com.unfurl.foundry.substrate.runstate.ToolSuspension("tenant", "run", "phase", "attempt",
+                null, "provider", "agent:w@1", Map.of(), workerScope, "model", 0, 2, call, "batch", now, "WORKER", "child-1");
+        assertThat(worker.isApproval()).isFalse();
+        assertThat(codec.fromJson(codec.toJson(worker), worker.getClass())).isEqualTo(worker);
+        // An approved call that then waits on its worker keeps its approval id in the request metadata.
+        new com.unfurl.foundry.substrate.runstate.ToolSuspension("tenant", "run", "phase", "attempt",
+                null, "provider", "agent:w@1", Map.of(), approvalScope, "model", 0, 2, call, "batch", now, "WORKER", "child-1");
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> new com.unfurl.foundry.substrate.runstate.ToolSuspension(
+                "tenant", "run", "phase", "attempt", "approval", "provider", "agent:w@1", Map.of(), approvalScope, "model",
+                0, 2, call, "batch", now, "WORKER", "child-1")).hasMessageContaining("either an approval or a wait");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> new com.unfurl.foundry.substrate.runstate.ToolSuspension(
+                "tenant", "run", "phase", "attempt", null, "provider", "agent:w@1", Map.of(), workerScope, "model",
+                0, 2, call, "batch", now, null, null)).hasMessageContaining("either an approval or a wait");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> new com.unfurl.foundry.substrate.runstate.ToolSuspension(
+                "tenant", "run", "phase", "attempt", null, "provider", "agent:w@1", Map.of(), workerScope, "model",
+                0, 2, call, "batch", now, "WORKER", " ")).hasMessageContaining("waitReference");
+    }
+
     /** Snapshot safety contract: opaque/non-finite/cyclic values and oversized batches are rejected before persistence. */
     @Test void refusesUnsafeSuspendedPayloadsAndBounds() {
         for (Object invalid : List.of(Double.NaN, Double.POSITIVE_INFINITY, new Object())) {

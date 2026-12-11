@@ -495,6 +495,9 @@ public interface ToolExecutor {
 public interface ToolRegistry {
     boolean hasTool(String toolName, ExecutionContext context);
     Optional<ToolExecutor> resolveTool(String toolName, ExecutionContext context);
+    default Optional<ToolDescription> describeTool(String toolName, ExecutionContext context) { // slice 11
+        return Optional.empty();
+    }
 }
 
 public interface RagRetriever {
@@ -1118,6 +1121,84 @@ findings as data, not only as one exception message.
   built from JSON, before there is a definition to validate. The host reports that failure at the path its JSON reader
   gives (Foundry LLD-agent-configurator-and-console 10.1). Whether references resolve (tools, prompts, models, agents,
   input policies) is the host's check.
+
+### Tool descriptions (build-spec slice 11; Foundry Phase 10 slice 5)
+
+A supervisor's model has to know what each worker expects: an agent tool's arguments are the worker's whole input,
+validated against the worker's `inputSchema` when the worker starts. Until now the engine offered every tool to the
+model with the same open schema (`{type: object, additionalProperties: true}`) and the description `Foundry registered
+tool: <name>`, because the `ToolRegistry` port could say only whether a tool exists. A registry can now describe a
+tool.
+
+- **`ToolDescription(String description, Map<String, Object> inputSchema)`** (Value Object, ports). `description` is
+  required and not blank. `inputSchema` is required, a JSON Schema object, and frozen (an immutable deep copy).
+- **`ToolRegistry.describeTool(String toolName, ExecutionContext context)`** returns `Optional<ToolDescription>`. It is
+  a default method that answers `Optional.empty()`, so every existing registry, `DefaultToolRegistry` included, is
+  unchanged. A registry answers only for a tool it would also resolve for the same context. A registry that decorates
+  another forwards the names it does not own, as it does for `hasTool` and `resolveTool`.
+- **The engine's tool schemas.** For each tool it offers in a phase (the phase's `allowedToolRefs`, else the agent's
+  `toolRefs`, each one the registry has), the engine sends `{name, description, inputSchema}` from the registry's
+  description when there is one, and the open entry otherwise. So a model request for undescribed tools is byte for
+  byte what it was. The textual tool instructions for adapters without native tool calls are built from the same list,
+  so they carry the description too. A description is guidance for the model only: the executor still validates its
+  own arguments (an agent tool's worker refuses input that does not match its `inputSchema` at start), and nothing in
+  the engine's tool loop, its journal or its checkpoints changes.
+
+Tests: `EmbeddedToolDescriptionTest` (a described tool is offered with its description and schema, natively and in the
+textual instructions; an undescribed tool and a registry that does not override `describeTool` are offered exactly as
+before; a description never changes how a call is resolved or executed) and the ports' record test (`ToolDescription`
+refuses a blank description and a missing schema, and freezes the schema).
+
+### Worker waits (build-spec slice 11; Foundry Phase 10 slice 5)
+
+A worker can stop before it finishes: its own tool may need an approval, or it may itself be a supervisor whose worker
+waits. Before this slice `DelegatingAgentTool` returned such a worker's waiting envelope to its supervisor as a
+successful tool result, so the supervisor's model read "waiting" as the worker's answer. Now the supervisor waits too
+(product owner, 2026-12-10): its phase suspends on the worker, and once the worker has finished, a continuation reattaches
+to the same worker run and hands its outcome to the supervisor as the tool's result.
+
+- **`ToolCallWait(String kind, String reference, Map<String, Object> details)`** (Value Object, ports). `kind` is a
+  non-blank upper-case token; this slice defines `WORKER`, whose `reference` is the worker's child run id and whose
+  `details` are `{workerRef, childRunId, activationId, workerStatus}` (identifiers and the worker's waiting status, never
+  input or output). `details` is frozen.
+- **`ToolCallResult.pendingWait`** (new last component, `ToolCallWait`, null for every other result; omitted from JSON
+  when null, so stored results encode as before; the existing constructors leave it null; `wait` would clash with
+  `Object.wait()`). `ToolCallResult.waiting(wait)` builds a result with `success = false` and the structured failure
+  `TOOL_WAITING` (`BUSINESS_RULE`, not retryable), so a consumer that does not know waits sees a failure, never an
+  invented success. `withMetadata` and `withOutput` keep the wait. A result with a wait has no output.
+- **`DelegatingAgentTool`.** A worker whose delegation result is a terminal with status `WAITING_FOR_USER`,
+  `WAITING_FOR_APPROVAL` or `WAITING_FOR_WORKER` returns `ToolCallResult.waiting(new ToolCallWait("WORKER", childRunId,
+  {workerRef, childRunId, activationId, workerStatus}))` with the usual identity metadata. `DELEGATION_COMPLETED`
+  then carries `outcome: WAITING` and `workerStatus`; the payload stays metadata only.
+- **`ToolSuspension`** gains `waitKind` and `waitReference` (both null for an approval; omitted from JSON when null, so a
+  stored approval suspension reads and encodes as before). Exactly one of `approvalId` and `waitKind` is set. A worker
+  suspension's request metadata is the sent request's: the tool-call scope, and the approval id when the call was
+  approved before it was sent (an agent tool under an approval rule); `isApproval()` tells the two apart.
+- **The engine suspends on a waiting result.** When a tool call's result has a `WORKER` wait, fresh or retained, the
+  phase becomes `WAITING` with a `ToolSuspension` for that call: the same `toolCallId`, `waitKind` and `waitReference`
+  from the wait, and the remaining batch starting at this call (as an approval suspension keeps it). The call is not added to the
+  phase's tool calls, the cost and iteration count are those before it, and the phase output is `{kind:
+  waiting_for_worker, agentRunId, phaseId, toolCallId, childRunId}`. The run is `WAITING`; the engine publishes
+  `AGENT_WAITING`, and `TOOL_APPROVAL_REQUIRED` only for an approval suspension. A fenced run's suspension is written
+  under its fence as every other save. The after-interceptors do not run on a waiting result (it has no output to
+  normalize); they run on the call's final result when it resumes. A wait of any other kind stays the failure
+  `TOOL_WAITING` it is.
+- **Continuation.** `continueTool` accepts a worker suspension exactly as an approval one: the retained call is executed
+  by the host's `SuspendedToolExecutor` (which, for an agent tool, reattaches to the worker). A retained call whose result
+  is waiting again suspends again under the same `toolCallId`; a final result continues the loop as any tool result.
+- **Statuses.** `AgentTerminalStatus.WAITING_FOR_WORKER`; `TerminalEnvelopeNormalizer` maps `kind:
+  waiting_for_worker` to it. `AgentHarnessStatus.WAITING_FOR_WORKER`: the harness's decision for a `WAITING` child
+  whose waiting phase is suspended on a worker (an approval suspension stays `WAITING_FOR_APPROVAL`), with decision kind
+  `waiting_for_worker`. `continueChild` treats it as it treats a child approval: the same child, continued by the host,
+  replaces the last observation without spending a turn. A delegation result for a child waiting on a worker is the
+  terminal with status `WAITING_FOR_WORKER`, so a supervisor of a supervisor waits in turn.
+
+Tests: `EmbeddedWorkerWaitTest` (a worker waiting for approval suspends its supervisor's phase with a worker suspension
+and no tool result; continuing after the worker completes reattaches to the same child and feeds its output to the
+model; a worker still waiting re-suspends under the same tool-call id; a supervisor of a supervisor waits with
+`WAITING_FOR_WORKER`; a stored approval suspension encodes byte for byte as before), the records' tests
+(`ToolCallResult.waiting`, `ToolSuspension`'s one-of rule), `TerminalEnvelopeNormalizerTest` and the harness test (a
+supervisor child waiting on a worker is `WAITING_FOR_WORKER`, its continuation replaces the observation).
 
 ## Implementation Sequence
 

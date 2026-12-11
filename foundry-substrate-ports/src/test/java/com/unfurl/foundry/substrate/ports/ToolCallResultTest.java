@@ -74,4 +74,40 @@ class ToolCallResultTest {
 
         assertThat(result.failure().category()).isEqualTo(category);
     }
+
+    /** Worker waits: a waiting result is the failure TOOL_WAITING without output, and copies keep its wait. */
+    @Test
+    void waitingResultIsAFailureThatKeepsItsWait() {
+        ToolCallWait wait = new ToolCallWait(ToolCallWait.WORKER, "child-1", Map.of("workerStatus", "WAITING_FOR_APPROVAL"));
+        ToolCallResult result = ToolCallResult.waiting(wait);
+
+        assertThat(result.success()).isFalse();
+        assertThat(result.waits()).isTrue();
+        assertThat(result.errorCode()).isEqualTo(ToolCallResult.TOOL_WAITING);
+        assertThat(result.failure().category()).isEqualTo(FailureCategory.BUSINESS_RULE);
+        assertThat(result.failure().retryable()).isFalse();
+        assertThat(result.output()).isEmpty();
+        assertThat(result.withMetadata(Map.of("k", "v")).pendingWait()).isEqualTo(wait);
+        assertThat(result.withOutput(Map.of()).pendingWait()).isEqualTo(wait);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> result.withOutput(Map.of("x", 1)))
+                .isInstanceOf(IllegalArgumentException.class);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> new ToolCallResult(true, Map.of(), null, null, null,
+                Map.of(), wait)).isInstanceOf(IllegalArgumentException.class);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> new ToolCallWait("worker", "child-1", Map.of()))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    /** Worker waits: the wait is omitted from JSON when absent, so every other result encodes as before. */
+    @Test
+    void jsonOmitsAnAbsentWaitAndHidesQueries() throws Exception {
+        var json = new com.fasterxml.jackson.databind.ObjectMapper();
+        String plain = json.writeValueAsString(ToolCallResult.success(Map.of("a", 1)));
+        String waiting = json.writeValueAsString(ToolCallResult.waiting(new ToolCallWait(ToolCallWait.WORKER, "child-1", Map.of())));
+
+        assertThat(plain).doesNotContain("pendingWait").doesNotContain("waits");
+        assertThat(waiting).contains("\"pendingWait\":{\"kind\":\"WORKER\",\"reference\":\"child-1\",\"details\":{}}")
+                .doesNotContain("\"worker\"");
+        assertThat(json.readValue(waiting, ToolCallResult.class).pendingWait())
+                .isEqualTo(new ToolCallWait(ToolCallWait.WORKER, "child-1", Map.of()));
+    }
 }

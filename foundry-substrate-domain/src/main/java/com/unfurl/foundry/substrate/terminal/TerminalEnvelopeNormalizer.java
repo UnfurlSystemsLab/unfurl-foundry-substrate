@@ -29,6 +29,10 @@ public final class TerminalEnvelopeNormalizer {
         if (kind.equals("approval") || kind.equals("waiting_for_approval")) {
             return envelope(AgentTerminalStatus.WAITING_FOR_APPROVAL, output, questions, null);
         }
+        // A phase suspended on a delegated worker that waits (substrate LLD, Worker waits).
+        if (kind.equals("waiting_for_worker")) {
+            return envelope(AgentTerminalStatus.WAITING_FOR_WORKER, output, questions, null);
+        }
         if (kind.equals("clarify") || kind.equals("waiting_for_user") || !questions.isEmpty()) {
             return envelope(AgentTerminalStatus.WAITING_FOR_USER, output, questions, null);
         }
