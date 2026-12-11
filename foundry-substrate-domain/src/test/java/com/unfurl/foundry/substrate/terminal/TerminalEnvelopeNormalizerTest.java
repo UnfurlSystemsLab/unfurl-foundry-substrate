@@ -26,6 +26,8 @@ class TerminalEnvelopeNormalizerTest {
                 .isEqualTo(AgentTerminalStatus.ESCALATED);
         assertThat(normalizer.normalize(Map.of("kind", "cancelled")).status())
                 .isEqualTo(AgentTerminalStatus.CANCELLED);
+        assertThat(normalizer.normalize(Map.of("kind", "waiting_for_worker", "childRunId", "child-1")).status())
+                .isEqualTo(AgentTerminalStatus.WAITING_FOR_WORKER);
     }
 
     /** Verifies malformed clarification fails closed with a structured validation error. */

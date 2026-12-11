@@ -15,7 +15,9 @@ import com.unfurl.foundry.substrate.ports.AgentEventSink;
 import com.unfurl.foundry.substrate.ports.ToolCallRequest;
 import com.unfurl.foundry.substrate.ports.ToolCallResult;
 import com.unfurl.foundry.substrate.ports.ToolCallScope;
+import com.unfurl.foundry.substrate.ports.ToolCallWait;
 import com.unfurl.foundry.substrate.ports.ToolExecutor;
+import com.unfurl.foundry.substrate.terminal.AgentTerminalStatus;
 import com.unfurl.substrate.policy.ExecutionContext;
 
 import java.nio.charset.StandardCharsets;
@@ -27,6 +29,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -40,11 +43,16 @@ import java.util.UUID;
  * enforces the supervisor's {@link DelegationPolicy#maxDepth()} and takes the child run over through the host's
  * {@link ActivationFencing}; only the new fence's holder may then start or continue it.
  *
+ * <p>A worker that stops to wait (for a user, a tool approval or its own worker) has not finished: the call returns
+ * {@link ToolCallResult#waiting(ToolCallWait)} with a {@code WORKER} wait naming the child run, and the engine suspends
+ * the supervisor's phase on it (substrate LLD, <em>Worker waits</em>). Calling again for the same tool attempt, once the
+ * worker has finished, reattaches to the same child and returns its outcome.
+ *
  * <p>One instance serves one supervisor (its agent id names the events) and one worker.
  */
 public final class DelegatingAgentTool implements ToolExecutor {
-    /** Execution-context metadata key holding the current delegation depth (absent = 0, a top-level run). */
-    public static final String DEPTH_KEY = "unfurl.delegationDepth";
+    /** Execution-context metadata key holding the current delegation depth ({@link DelegationPolicy#DEPTH_KEY}). */
+    public static final String DEPTH_KEY = DelegationPolicy.DEPTH_KEY;
 
     private final String supervisorAgentId;
     private final AgentToolRef worker;
@@ -52,6 +60,10 @@ public final class DelegatingAgentTool implements ToolExecutor {
     private final AgentDelegate delegate;
     private final ActivationFencing fencing;
     private final AgentEventSink events;
+
+    /** Worker terminal statuses that mean the worker has not finished but waits. */
+    private static final Set<AgentTerminalStatus> WAITING = Set.of(AgentTerminalStatus.WAITING_FOR_USER,
+            AgentTerminalStatus.WAITING_FOR_APPROVAL, AgentTerminalStatus.WAITING_FOR_WORKER);
 
     /** Constructor: binds one supervisor's agent tool to its worker, delegation bound, delegate, fencing and events. */
     public DelegatingAgentTool(String supervisorAgentId, AgentToolRef worker, DelegationPolicy policy,
@@ -106,10 +118,17 @@ public final class DelegatingAgentTool implements ToolExecutor {
         AgentDelegationResult result = delegate.invoke(new AgentDelegationRequest(worker.agentRef(),
                 "Agent tool call " + worker.toolRef(), Map.of(), null, null, null, caller.permissions(), null,
                 Map.of("activationId", activationId), request.arguments(), activationId, childRunId, next), delegated);
+        boolean waits = result.success() && WAITING.contains(result.terminal().status());
         Map<String, Object> completed = new LinkedHashMap<>(identity);
-        completed.put("outcome", result.success() ? "SUCCEEDED" : "FAILED");
+        completed.put("outcome", waits ? "WAITING" : result.success() ? "SUCCEEDED" : "FAILED");
+        if (waits) completed.put("workerStatus", result.terminal().status().name());
         if (!result.success()) completed.put("failureCode", result.failure().code());
         publish(scope, caller, AgentEventType.DELEGATION_COMPLETED, completed);
+        if (waits) {
+            Map<String, Object> details = new LinkedHashMap<>(identity);
+            details.put("workerStatus", result.terminal().status().name());
+            return ToolCallResult.waiting(new ToolCallWait(ToolCallWait.WORKER, childRunId, details)).withMetadata(identity);
+        }
         return result.success()
                 ? ToolCallResult.success(result.terminal().output()).withMetadata(identity)
                 : ToolCallResult.failure(result.failure()).withMetadata(identity);
@@ -134,14 +153,9 @@ public final class DelegatingAgentTool implements ToolExecutor {
         }
     }
 
-    /** Parser: the caller's delegation depth; absent is 0, anything but a non-negative integer is refused. */
+    /** Parser: the caller's delegation depth ({@link DelegationPolicy#depth}). */
     private static int depth(ExecutionContext context) {
-        Object value = context.metadata().get(DEPTH_KEY);
-        if (value == null) return 0;
-        if (value instanceof Number number && number.intValue() >= 0 && number.doubleValue() == number.intValue()) {
-            return number.intValue();
-        }
-        throw new IllegalArgumentException(DEPTH_KEY + " must be a non-negative integer");
+        return DelegationPolicy.depth(context.metadata());
     }
 
     /** Factory: a structured refusal made before any takeover or start. */

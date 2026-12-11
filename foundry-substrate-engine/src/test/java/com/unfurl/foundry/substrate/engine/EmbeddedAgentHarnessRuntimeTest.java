@@ -304,6 +304,60 @@ class EmbeddedAgentHarnessRuntimeTest {
     }
 
     /** Fixture builder: creates a failed inner run carrying an approval id as partial output. */
+    /**
+     * Worker waits (substrate LLD): a child whose phase waits on a delegated worker makes the harness WAITING_FOR_WORKER;
+     * no replacement turn may resume it, and the host's continuation of the same child replaces the observation.
+     */
+    @Test
+    void childWaitingOnAWorkerIsContinuedNotReplaced() {
+        AgentDefinition agent = agent(Map.of());
+        ScriptedAgentRuntime agentRuntime = new ScriptedAgentRuntime(List.of(workerWaitingRun("inner-1", agent)));
+        var store = new InMemoryAgentHarnessStateStore();
+        var engine = new EmbeddedAgentHarnessRuntime(agentRuntime,
+                new com.unfurl.foundry.substrate.agent.AgentHarnessDefinitionValidator(),
+                new com.unfurl.foundry.substrate.terminal.TerminalEnvelopeNormalizer(), store);
+        var harness = harness(agent, 3);
+
+        AgentHarnessRunState waiting = engine.start(harness, Map.of(), ExecutionContext.empty());
+
+        assertThat(waiting.status()).isEqualTo(AgentHarnessStatus.WAITING_FOR_WORKER);
+        assertThat(waiting.terminalEnvelope().status()).isEqualTo(AgentTerminalStatus.WAITING_FOR_WORKER);
+        assertThat(waiting.observations().getLast().decisionKind()).isEqualTo("waiting_for_worker");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> engine.resume(waiting.runId(), Map.of("go", true),
+                ExecutionContext.empty())).hasMessageContaining("replacement harness turns are forbidden");
+
+        var execution = store.load(waiting.runId(), ExecutionContext.empty()).orElseThrow();
+        var current = execution.state();
+        var claimed = new AgentHarnessRunState(current.tenantId(), current.runId(), current.harnessId(),
+                current.harnessVersion(), AgentHarnessStatus.RUNNING, current.turn(), current.originalInput(),
+                current.latestInput(), current.observations(), Map.of(), null, null, current.createdAt(), Instant.now(), null);
+        store.save(new AgentHarnessStateStore.AgentHarnessExecution(harness, claimed), ExecutionContext.empty());
+        AgentHarnessRunState done = engine.continueChild(waiting.runId(),
+                completedRun("inner-1", agent, Map.of("kind", "complete", "result", "done")), ExecutionContext.empty());
+
+        assertThat(done.status()).isEqualTo(AgentHarnessStatus.COMPLETED);
+        assertThat(done.turn()).isEqualTo(1);
+        assertThat(done.observations()).singleElement().satisfies(observation ->
+                assertThat(observation.agentStatus()).isEqualTo(AgentRunStatus.COMPLETED));
+        assertThat(agentRuntime.inputs()).hasSize(1);
+    }
+
+    /** Fixture Factory: a child run whose single phase waits on a delegated worker (a WORKER tool suspension). */
+    private AgentRunState workerWaitingRun(String runId, AgentDefinition agent) {
+        Instant now = Instant.now();
+        String phaseId = agent.phases().getFirst().id();
+        Map<String, Object> scope = Map.of("agentRunId", runId, "phaseId", phaseId, "toolCallId", "call-1");
+        var suspension = new com.unfurl.foundry.substrate.runstate.ToolSuspension(null, runId, phaseId, "call-1", null,
+                "provider-1", "agent:worker@1", Map.of(), scope, "model", 0, 2,
+                List.of(new com.unfurl.foundry.substrate.model.ModelToolCall("provider-1", "agent:worker@1", Map.of())),
+                "delegating", now, "WORKER", "child-worker");
+        AgentPhaseState waiting = new AgentPhaseState(phaseId, AgentPhaseStatus.WAITING, Map.of(), List.of(), List.of(),
+                Map.of("kind", "waiting_for_worker", "agentRunId", runId, "phaseId", phaseId, "toolCallId", "call-1",
+                        "childRunId", "child-worker"), null, null, now, null, suspension);
+        return new AgentRunState(null, runId, agent.id(), agent.version(), AgentRunStatus.WAITING,
+                Map.of(), Map.of(phaseId, waiting), CostAccounting.empty(Map.of()), null, null, now, now);
+    }
+
     private AgentRunState approvalRun(String runId, AgentDefinition agent, String approvalId) {
         Instant now = Instant.now();
         String phaseId = agent.phases().getFirst().id();

@@ -586,7 +586,8 @@ public final class EmbeddedAgentRuntime implements AgentRuntime, AgentToolContin
         if (result.status() == AgentPhaseStatus.WAITING) {
             var waiting = save(state, AgentRunStatus.WAITING, context);
             var transaction = result.suspension();
-            emit(context, state, phase.id(), AgentEventType.TOOL_APPROVAL_REQUIRED, Map.of(
+            // A wait on what a sent call started (a worker) needs no approval; only an approval wait announces one.
+            if (transaction.isApproval()) emit(context, state, phase.id(), AgentEventType.TOOL_APPROVAL_REQUIRED, Map.of(
                     "tool", transaction.toolName(), "toolCallId", transaction.toolCallId(), "approvalId", transaction.approvalId()));
             emitRun(context, waiting, AgentEventType.AGENT_WAITING, Map.of("phaseId", phase.id()));
             return java.util.Optional.of(waiting);
@@ -650,6 +651,31 @@ public final class EmbeddedAgentRuntime implements AgentRuntime, AgentToolContin
             int iterations, Instant started, ExecutionContext context, ToolSuspension pending, SuspendedToolExecutor pendingExecutor) {
         return preserveToolObservations(executeToolLoopBody(state, phase, provider, modelRef, resolvedInput,
                 messages, toolCalls, response, iterations, started, context, pending, pendingExecutor), toolCalls);
+    }
+
+    /**
+     * Suspension Projector (substrate LLD, <em>Worker waits</em>): the phase snapshot when a sent call returned a worker
+     * wait. The phase is {@code WAITING} with a wait {@link ToolSuspension} for the call, under its tool-call id, holding
+     * the sent request and the batch from this call on, so a continuation resumes exactly here; the call is not an
+     * observation yet, and the cost and iteration count are those before it. Only {@code WORKER} waits reach here; any
+     * other kind is the failure {@code TOOL_WAITING} it already is.
+     */
+    private AgentPhaseState waitingOnTool(State state, AgentPhase phase, String modelRef, Map<String, Object> resolvedInput,
+            List<Message> messages, List<ToolCall> toolCalls, ModelResponse response, int callIndex, int iterations,
+            Instant started, com.unfurl.foundry.substrate.ports.ToolCallScope toolScope, ModelToolCall call,
+            Map<String, Object> arguments, Map<String, Object> requestMetadata, com.unfurl.foundry.substrate.ports.ToolCallWait wait) {
+        var suspension = new ToolSuspension(state.tenantId, state.runId, phase.id(), toolScope.toolCallId(), null,
+                call.id(), call.toolName(), arguments, requestMetadata, modelRef, iterations, phase.maxToolIterations(),
+                response.toolCalls().subList(callIndex, response.toolCalls().size()),
+                response.message() == null ? "" : response.message().content(), Instant.now(), wait.kind(), wait.reference());
+        Map<String, Object> output = new LinkedHashMap<>();
+        output.put("kind", "waiting_for_worker");
+        output.put("agentRunId", state.runId);
+        output.put("phaseId", phase.id());
+        output.put("toolCallId", toolScope.toolCallId());
+        output.put("childRunId", wait.reference());
+        return new AgentPhaseState(phase.id(), AgentPhaseStatus.WAITING, resolvedInput, messages, toolCalls,
+                Map.copyOf(output), null, null, started, null, suspension);
     }
 
     /** Failure Projector: preserves all completed observations even when validation, model or admission fails after a tool. */
@@ -731,6 +757,13 @@ public final class EmbeddedAgentRuntime implements AgentRuntime, AgentToolContin
                             return executor.execute(effectiveRequest, context);
                         });
                 ToolCallResult received = toolResult;
+                if (received.waits() && received.pendingWait().isWorker()) {
+                    // The call started a worker that waits: the phase waits on it (substrate LLD, Worker waits). The
+                    // result carries no output, so the after-chain runs on the final result once the call resumes.
+                    return waitingOnTool(state, phase, modelRef, resolvedInput, messages, toolCalls, response, callIndex,
+                            iterations, started, toolScope, call, effectiveArguments, interceptorDecision.metadata(),
+                            received.pendingWait());
+                }
                 toolResult = underFence(state, () -> toolCallInterceptors.after(effectiveRequest, received, context));
                 toolCalls.add(new ToolCall(call.id(), call.toolName(), effectiveArguments,
                         toolResult.output(), toolResult.errorCode(), toolResult.errorMessage(), toolStart, Instant.now()));
@@ -1317,7 +1350,9 @@ public final class EmbeddedAgentRuntime implements AgentRuntime, AgentToolContin
 
 /**
  * Tool schema projector: exposes the phase's allowed Foundry tool names to provider adapters without leaking
- * concrete executor implementations or transport details out of the ToolRegistry port.
+ * concrete executor implementations or transport details out of the ToolRegistry port. A tool the registry describes
+ * (build-spec slice 11) is offered with its own description and argument schema; every other tool keeps the open
+ * default entry, so a request for undescribed tools is unchanged.
  */
     private List<Map<String, Object>> toolSchemas(AgentDefinition agent, AgentPhase phase, ExecutionContext context) {
         List<String> candidates = phase.allowedToolRefs().isEmpty() ? agent.toolRefs() : phase.allowedToolRefs();
@@ -1326,12 +1361,17 @@ public final class EmbeddedAgentRuntime implements AgentRuntime, AgentToolContin
             if (toolName == null || toolName.isBlank() || !toolRegistry.hasTool(toolName, context)) {
                 continue;
             }
-            schemas.add(Map.of(
-                    "name", toolName,
-                    "description", "Foundry registered tool: " + toolName,
-                    "inputSchema", Map.of(
-                            "type", "object",
-                            "additionalProperties", true)));
+            schemas.add(toolRegistry.describeTool(toolName, context)
+                    .map(described -> Map.<String, Object>of(
+                            "name", toolName,
+                            "description", described.description(),
+                            "inputSchema", described.inputSchema()))
+                    .orElseGet(() -> Map.of(
+                            "name", toolName,
+                            "description", "Foundry registered tool: " + toolName,
+                            "inputSchema", Map.of(
+                                    "type", "object",
+                                    "additionalProperties", true))));
         }
         return List.copyOf(schemas);
     }

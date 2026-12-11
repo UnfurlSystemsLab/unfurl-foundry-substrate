@@ -107,6 +107,7 @@ public final class EmbeddedAgentHarnessRuntime implements AgentHarnessRuntime, c
         AgentHarnessRunState current = execution.state();
         if (current.status() != AgentHarnessStatus.WAITING_FOR_USER
                 && current.status() != AgentHarnessStatus.WAITING_FOR_APPROVAL
+                && current.status() != AgentHarnessStatus.WAITING_FOR_WORKER
                 && current.status() != AgentHarnessStatus.ESCALATED) {
             return current;
         }
@@ -213,6 +214,7 @@ public final class EmbeddedAgentHarnessRuntime implements AgentHarnessRuntime, c
             if (decision.status() == AgentHarnessStatus.COMPLETED
                     || decision.status() == AgentHarnessStatus.WAITING_FOR_USER
                     || decision.status() == AgentHarnessStatus.WAITING_FOR_APPROVAL
+                    || decision.status() == AgentHarnessStatus.WAITING_FOR_WORKER
                     || decision.status() == AgentHarnessStatus.ESCALATED
                     || decision.status() == AgentHarnessStatus.GAP
                     || decision.status() == AgentHarnessStatus.FAILED
@@ -303,11 +305,20 @@ public final class EmbeddedAgentHarnessRuntime implements AgentHarnessRuntime, c
     }
 
     /**
-     * Strategy: interprets a terminal agent output as the next harness decision.
+     * Strategy: interprets a terminal agent output as the next harness decision. A waiting child waits for a tool
+     * approval, or (substrate LLD, Worker waits) on a delegated worker that waits; either way the host continues the same
+     * child, never a replacement turn.
      */
     private Decision decide(AgentRunState agentRun, Map<String, Object> output) {
-        if (agentRun.status() == AgentRunStatus.WAITING) return new Decision(
-                AgentHarnessStatus.WAITING_FOR_APPROVAL, "waiting_for_approval", Map.of(), null, "Tool call requires approval");
+        if (agentRun.status() == AgentRunStatus.WAITING) {
+            boolean onWorker = agentRun.phases().values().stream()
+                    .anyMatch(phase -> phase.suspension() != null && !phase.suspension().isApproval());
+            return onWorker
+                    ? new Decision(AgentHarnessStatus.WAITING_FOR_WORKER, "waiting_for_worker", Map.of(), null,
+                            "Delegated worker is waiting")
+                    : new Decision(AgentHarnessStatus.WAITING_FOR_APPROVAL, "waiting_for_approval", Map.of(), null,
+                            "Tool call requires approval");
+        }
         if (agentRun.status() == AgentRunStatus.FAILED) {
             if ("TOOL_APPROVAL_REQUIRED".equals(agentRun.errorCode())) {
                 return new Decision(AgentHarnessStatus.WAITING_FOR_APPROVAL, "waiting_for_approval",
@@ -338,6 +349,7 @@ public final class EmbeddedAgentHarnessRuntime implements AgentHarnessRuntime, c
             case COMPLETED -> AgentHarnessStatus.COMPLETED;
             case WAITING_FOR_USER -> AgentHarnessStatus.WAITING_FOR_USER;
             case WAITING_FOR_APPROVAL -> AgentHarnessStatus.WAITING_FOR_APPROVAL;
+            case WAITING_FOR_WORKER -> AgentHarnessStatus.WAITING_FOR_WORKER;
             case ESCALATED -> AgentHarnessStatus.ESCALATED;
             case GAP -> AgentHarnessStatus.GAP;
             case FAILED -> AgentHarnessStatus.FAILED;
@@ -390,6 +402,7 @@ public final class EmbeddedAgentHarnessRuntime implements AgentHarnessRuntime, c
             String kind = switch (status) {
                 case WAITING_FOR_USER -> "clarify";
                 case WAITING_FOR_APPROVAL -> "waiting_for_approval";
+                case WAITING_FOR_WORKER -> "waiting_for_worker";
                 case ESCALATED -> "escalated";
                 case GAP -> "gap";
                 case CANCELLED -> "cancelled";

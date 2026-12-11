@@ -1,13 +1,20 @@
 package com.unfurl.foundry.substrate.ports;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.unfurl.foundry.substrate.failure.FailureCategory;
 import com.unfurl.foundry.substrate.failure.StructuredFailure;
 
 import java.util.Map;
 
 /**
- * record for the Foundry AI substrate surface; documents the ToolCallResult contract used by DCP ports, adapters, or domain code.
- * Inputs and outputs remain defined by the declared fields and methods, with validation kept inside this type where present.
+ * Value Object: the outcome of one tool call, as a tool executor returns it and interceptors normalize it.
+ *
+ * <p>A result is a success with output, a failure with a {@link StructuredFailure}, or (substrate LLD, <em>Worker
+ * waits</em>) a call that has not finished because something it started is waiting: then {@link #pendingWait()} is
+ * set, the
+ * result is a failure {@code TOOL_WAITING} (so a consumer unaware of waits never reads it as a success), and it has no
+ * output. The engine suspends the calling phase on such a result. {@code pendingWait} is omitted from JSON when null, so every
+ * other result encodes as before.
  */
 public record ToolCallResult(
         boolean success,
@@ -15,8 +22,18 @@ public record ToolCallResult(
         String errorCode,
         String errorMessage,
         StructuredFailure failure,
-        Map<String, Object> metadata
+        Map<String, Object> metadata,
+        @JsonInclude(JsonInclude.Include.NON_NULL) ToolCallWait pendingWait
 ) {
+    /** The failure code of a result whose call waits ({@link #waiting(ToolCallWait)}). */
+    public static final String TOOL_WAITING = "TOOL_WAITING";
+
+    /** Compatibility constructor: the six-field contract before waits; the result does not wait. */
+    public ToolCallResult(boolean success, Map<String, Object> output, String errorCode, String errorMessage,
+                          StructuredFailure failure, Map<String, Object> metadata) {
+        this(success, output, errorCode, errorMessage, failure, metadata, null);
+    }
+
     /**
      * Compatibility constructor: preserves the former four-field Java contract and promotes legacy
      * failures into the canonical structured failure representation.
@@ -36,11 +53,15 @@ public record ToolCallResult(
     }
 
     /**
-     * Canonical constructor: enforces agreement between success, legacy aliases, and structured failure.
+     * Canonical constructor: enforces agreement between success, legacy aliases, and structured failure; a waiting
+     * result is a failure without output.
      */
     public ToolCallResult {
         output = output == null ? Map.of() : Map.copyOf(output);
         metadata = metadata == null ? Map.of() : Map.copyOf(metadata);
+        if (pendingWait != null && (success || !output.isEmpty())) {
+            throw new IllegalArgumentException("a waiting tool result is a failure without output");
+        }
         if (success) {
             if (failure != null) {
                 throw new IllegalArgumentException("successful tool result cannot contain failure");
@@ -94,13 +115,30 @@ public record ToolCallResult(
         return new ToolCallResult(false, required.partialOutput(), required.code(), required.message(), required, Map.of());
     }
 
-    /** Copy factory: preserves outcome and output while replacing policy/audit metadata. */
-    public ToolCallResult withMetadata(Map<String, Object> newMetadata) {
-        return new ToolCallResult(success, output, errorCode, errorMessage, failure, newMetadata);
+    /**
+     * Factory: a call that has not finished because {@code wait} is waiting. The result is the failure
+     * {@code TOOL_WAITING} ({@code BUSINESS_RULE}, not retryable) carrying the wait's kind and reference as details.
+     */
+    public static ToolCallResult waiting(ToolCallWait wait) {
+        ToolCallWait required = java.util.Objects.requireNonNull(wait, "wait");
+        StructuredFailure failure = new StructuredFailure(TOOL_WAITING, FailureCategory.BUSINESS_RULE, false, null,
+                "The tool call is waiting: " + required.kind() + " " + required.reference(), Map.of(),
+                Map.of("waitKind", required.kind(), "waitReference", required.reference()), Map.of());
+        return new ToolCallResult(false, Map.of(), failure.code(), failure.message(), failure, Map.of(), required);
     }
 
-    /** Copy factory: preserves outcome metadata while replacing normalized/redacted output. */
+    /** Query: whether the call waits ({@link #pendingWait()} is set). */
+    public boolean waits() {
+        return pendingWait != null;
+    }
+
+    /** Copy factory: preserves outcome, output and wait while replacing policy/audit metadata. */
+    public ToolCallResult withMetadata(Map<String, Object> newMetadata) {
+        return new ToolCallResult(success, output, errorCode, errorMessage, failure, newMetadata, pendingWait);
+    }
+
+    /** Copy factory: preserves outcome metadata and wait while replacing normalized/redacted output. */
     public ToolCallResult withOutput(Map<String, Object> newOutput) {
-        return new ToolCallResult(success, newOutput, errorCode, errorMessage, failure, metadata);
+        return new ToolCallResult(success, newOutput, errorCode, errorMessage, failure, metadata, pendingWait);
     }
 }
